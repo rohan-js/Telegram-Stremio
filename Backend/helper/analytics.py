@@ -7,14 +7,20 @@ from urllib.parse import urlparse
 import httpx
 
 from Backend import db
+from Backend.config import Telegram
+from Backend.helper.beta_access import is_exempt_token
 from Backend.helper.bounded import BoundedDict
 from Backend.helper.custom_dl import ACTIVE_STREAMS
+from Backend.helper.owner_alerts import schedule_owner_alert
+from Backend.helper.settings_manager import SettingsManager
 from Backend.logger import LOGGER
 
 _IP_CACHE = BoundedDict(2000)
 _IP_TTL = 6 * 3600
 _LAST_FULL = BoundedDict(2000)
 _FULL_INTERVAL = 60
+_TOKEN_GEO_HISTORY = BoundedDict(2000)
+_ASN_WINDOW_SEC = 2 * 3600
 #----- A user is "online" only while video bytes are actively flowing
 #----- (or within ONLINE_PLAY_WINDOW seconds of the last delivered chunk).
 #----- 25s = near real-time without flickering between player chunk requests.
@@ -154,17 +160,17 @@ def parse_device(user_agent: str) -> str:
 
 async def lookup_ip(ip: str) -> dict:
     if not ip or ip.startswith(("127.", "10.", "192.168.", "172.")) or ip in ("::1", "localhost"):
-        return {"country": "Local", "country_code": "", "city": "", "isp": "", "proxy": False}
+        return {"country": "Local", "country_code": "", "city": "", "isp": "", "asn": "", "proxy": False}
     now = time.time()
     cached = _IP_CACHE.get(ip)
     if cached and now - cached[1] < _IP_TTL:
         return cached[0]
-    data = {"country": "", "country_code": "", "city": "", "isp": "", "proxy": False}
+    data = {"country": "", "country_code": "", "city": "", "isp": "", "asn": "", "proxy": False}
     try:
         async with httpx.AsyncClient(timeout=6) as client:
             resp = await client.get(
                 f"http://ip-api.com/json/{ip}",
-                params={"fields": "status,country,countryCode,city,isp,proxy,hosting"},
+                params={"fields": "status,country,countryCode,city,isp,as,asname,proxy,hosting"},
             )
             if resp.status_code == 200:
                 j = resp.json()
@@ -174,12 +180,74 @@ async def lookup_ip(ip: str) -> dict:
                         "country_code": j.get("countryCode") or "",
                         "city": j.get("city") or "",
                         "isp": j.get("isp") or "",
+                        "asn": (j.get("as") or j.get("asname") or "").strip(),
                         "proxy": bool(j.get("proxy") or j.get("hosting")),
                     }
     except Exception as e:
         LOGGER.warning(f"[ANALYTICS] IP lookup failed for {ip}: {e}")
     _IP_CACHE[ip] = (data, now)
     return data
+
+
+async def _check_playback_anomaly(token: str, geo: dict, known_country: str = "") -> None:
+    """Alert owner when a personal token streams from a new country or >=3 ASNs in 2h."""
+    if not token or not geo:
+        return
+    if not getattr(SettingsManager.current(), "anomaly_alerts_enabled", True):
+        return
+    if geo.get("country") == "Local":
+        return
+    country_code = str(geo.get("country_code") or "").strip().upper()
+    asn = str(geo.get("asn") or "").strip()
+    if not country_code and not asn:
+        return
+
+    try:
+        token_doc = await db.get_api_token(token)
+    except Exception:
+        return
+    if not token_doc:
+        return
+    if is_exempt_token(token_doc):
+        return
+    default_tok = getattr(Telegram, "DEFAULT_ADDON_TOKEN", "") or ""
+    if token_doc.get("user_id") is None or (default_tok and token == default_tok):
+        return
+
+    now_ts = time.time()
+    hist = _TOKEN_GEO_HISTORY.get(token)
+    if not isinstance(hist, dict):
+        hist = {"countries": set(), "asn_events": []}
+        _TOKEN_GEO_HISTORY[token] = hist
+
+    countries: set[str] = hist["countries"]
+    if known_country and not countries:
+        countries.add(str(known_country).strip().upper())
+
+    new_country = bool(country_code and countries and country_code not in countries)
+    if country_code:
+        countries.add(country_code)
+
+    cutoff = now_ts - _ASN_WINDOW_SEC
+    asn_events = [(ts, a) for ts, a in hist["asn_events"] if ts >= cutoff]
+    if asn:
+        asn_events.append((now_ts, asn))
+    hist["asn_events"] = asn_events
+    distinct_asns = {a for _, a in asn_events if a}
+    multi_asn = len(distinct_asns) >= 3
+
+    if new_country or multi_asn:
+        reasons = []
+        if new_country:
+            reasons.append(f"new country {country_code}")
+        if multi_asn:
+            reasons.append(f"{len(distinct_asns)} distinct ASNs in 2h")
+        label = token_doc.get("name") or token[:8]
+        schedule_owner_alert(
+            f"[Geo Anomaly] Personal token '{label}' playback from {', '.join(reasons)} ({geo.get('city') or ''} {country_code}).",
+            key=f"geo-anomaly:{token}:{country_code}",
+            cooldown_sec=21600,
+        )
 
 
 async def _record(token: str, name: str, ip: str, user_agent: str, is_client: bool) -> None:
@@ -215,6 +283,15 @@ async def _record(token: str, name: str, ip: str, user_agent: str, is_client: bo
         return
     _LAST_FULL[token] = now_ts
 
+    known_country = ""
+    if not is_client:
+        try:
+            existing_doc = await coll.find_one({"_id": token}, {"country_code": 1})
+            if existing_doc:
+                known_country = str(existing_doc.get("country_code") or "")
+        except Exception:
+            pass
+
     geo = await lookup_ip(ip)
     try:
         await coll.update_one({"_id": token}, {"$set": {
@@ -222,10 +299,14 @@ async def _record(token: str, name: str, ip: str, user_agent: str, is_client: bo
             "country_code": geo.get("country_code"),
             "city": geo.get("city"),
             "isp": geo.get("isp"),
+            "asn": geo.get("asn") or "",
             "proxy": geo.get("proxy", False),
         }})
     except Exception as e:
         LOGGER.warning(f"[ANALYTICS] geo update failed: {e}")
+
+    if not is_client:
+        await _check_playback_anomaly(token, geo, known_country=known_country)
 
 
 #----- Called from the video byte-stream (/dl/): only refreshes presence, not device.

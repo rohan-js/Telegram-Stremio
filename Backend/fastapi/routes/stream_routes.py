@@ -73,910 +73,76 @@ from Backend.pyrofork.bot import (
 from Backend.config import Telegram
 from Backend.logger import LOGGER
 from Backend.fastapi.security.tokens import enforce_playback_token, verify_token
+
+try:
+    from Backend.fastapi.security.tokens import verify_stream_signature_if_present as _verify_stream_signature_impl
+except ImportError:
+    _verify_stream_signature_impl = None
+
+
+def verify_stream_signature_if_present(
+    token: str,
+    resource_id: str,
+    exp: Optional[int] = None,
+    sig: Optional[str] = None,
+) -> None:
+    if _verify_stream_signature_impl is not None:
+        _verify_stream_signature_impl(token, resource_id, exp=exp, sig=sig)
 import asyncio
 from pyrogram.file_id import FileId
 
+from .streaming import (
+    SUBTITLE_MIME_BY_EXTENSION,
+    VIDEO_MIME_BY_EXTENSION,
+    _FIRST_FILL_DEADLINE_SEC,
+    _FIRST_FILL_MAX_CONCURRENT,
+    _FIRST_FILL_MIN_CAP_BPS,
+    _THUMB_CACHE_MAX,
+    _THUMB_CACHE_TTL,
+    _TITLE_CACHE,
+    _TITLE_CACHE_MAX,
+    _TITLE_CACHE_TTL,
+    _client_route_trusted,
+    _content_disposition,
+    _dc_feed_capacity_bps,
+    _fill_first_cache_head,
+    _fills_active,
+    _first_fill_inflight,
+    _lookup_title,
+    _prune_thumb_cache,
+    _prune_title_cache,
+    _read_virtual_range,
+    _streamer_by_client,
+    _thumb_cache,
+    _title_cache,
+    _zip_media_streamer,
+    choose_effective_prefetch,
+    choose_smart_client,
+    count_active_telegram_streams,
+    decay_client_failures,
+    downloaded_torrent_stream_handler,
+    get_configured_stream_concurrency,
+    get_mem_available_mb,
+    get_streamer,
+    make_json_safe,
+    parse_range_header,
+    rank_pool_extras,
+    resolve_video_mime_type,
+    select_best_client,
+    select_probe_candidates,
+    select_telegram_chunk_size,
+    should_probe_request,
+    stream_file_range_with_usage,
+    subtitle_handler,
+    subtitle_mime_type,
+    thumb_handler,
+    track_usage_from_stats,
+)
+
 router = APIRouter(tags=["Streaming"])
-
-_streamer_by_client: Dict = {}
-
-_title_cache: Dict[str, tuple] = {}
-_TITLE_CACHE_TTL = 300
-_TITLE_CACHE_MAX = 512
-
-
-def _prune_title_cache() -> None:
-    """Bound the TTL cache: expired entries first, then oldest-by-expiry.
-
-    The TTL was checked on read but entries were never removed, so the dict
-    grew with every stream id ever seen for the process lifetime."""
-    if len(_title_cache) <= _TITLE_CACHE_MAX:
-        return
-    now = time.time()
-    for key in [k for k, v in _title_cache.items() if now >= v[1]]:
-        _title_cache.pop(key, None)
-    overflow = len(_title_cache) - _TITLE_CACHE_MAX
-    if overflow > 0:
-        oldest = sorted(_title_cache.items(), key=lambda kv: kv[1][1])[:overflow]
-        for key, _ in oldest:
-            _title_cache.pop(key, None)
-
-
-async def _lookup_title(stream_id_hash: str, decoded_name: str) -> str:
-    """Resolve a stream title from the TTL cache, DB, or the decoded URL name."""
-    if not stream_id_hash:
-        return decoded_name
-    now = time.time()
-    cached = _title_cache.get(stream_id_hash)
-    if cached and now < cached[1]:
-        return cached[0] or decoded_name
-    db_title = await db.get_title_by_stream_id(stream_id_hash)
-    _title_cache[stream_id_hash] = (db_title, now + _TITLE_CACHE_TTL)
-    _prune_title_cache()
-    return db_title or decoded_name
-
-
-def _content_disposition(file_name, disposition="inline"):
-    ascii_fallback = str(file_name).encode("ascii", "ignore").decode("ascii").replace('"', "").strip() or "file"
-    return f"{disposition}; filename=\"{ascii_fallback}\"; filename*=UTF-8''{quote(str(file_name), safe='')}"
-
-VIDEO_MIME_BY_EXTENSION = {
-    ".mkv": "video/x-matroska",
-    ".mp4": "video/mp4",
-    ".m4v": "video/mp4",
-    ".webm": "video/webm",
-    ".avi": "video/x-msvideo",
-    ".mov": "video/quicktime",
-    ".flv": "video/x-flv",
-    ".wmv": "video/x-ms-wmv",
-    ".ts": "video/mp2t",
-}
-
-
-def resolve_video_mime_type(file_name: str | None, telegram_mime: str | None = None) -> str:
-    ext = Path(file_name or "").suffix.lower()
-    if ext in VIDEO_MIME_BY_EXTENSION:
-        return VIDEO_MIME_BY_EXTENSION[ext]
-
-    telegram_mime = (telegram_mime or "").split(";", 1)[0].strip().lower()
-    if telegram_mime.startswith("video/"):
-        return telegram_mime
-
-    guessed_mime = mimetypes.guess_type(file_name or "")[0]
-    return guessed_mime or "application/octet-stream"
-
-
-def make_json_safe(obj):
-    if isinstance(obj, deque):
-        return list(obj)
-    if isinstance(obj, (set, tuple)):
-        return list(obj)
-    if isinstance(obj, bytes):
-        return obj.decode("utf-8", errors="ignore")
-    if isinstance(obj, dict):
-        return {k: make_json_safe(v) for k, v in obj.items()}
-    if isinstance(obj, list):
-        return [make_json_safe(v) for v in obj]
-    return obj
-
-
-SUBTITLE_MIME_BY_EXTENSION = {
-    ".srt": "application/x-subrip; charset=utf-8",
-    ".vtt": "text/vtt; charset=utf-8",
-    ".ass": "text/x-ssa; charset=utf-8",
-    ".ssa": "text/x-ssa; charset=utf-8",
-    ".sub": "text/plain; charset=utf-8",
-}
-
-
-def subtitle_mime_type(name: str | None) -> str:
-    ext = Path(name or "").suffix.lower()
-    return SUBTITLE_MIME_BY_EXTENSION.get(ext, "text/plain; charset=utf-8")
-
-
-def parse_range_header(range_header: str, file_size: int):
-    """
-    Parse HTTP Range header.
-
-    Supports:
-    bytes=1000-2000
-    bytes=1000-
-    bytes=-2000
-    """
-    if not range_header:
-        return 0, file_size - 1
-
-    try:
-        value = range_header.replace("bytes=", "").strip()
-        start_str, end_str = value.split("-")
-
-        if start_str == "":
-            length = int(end_str)
-            start = file_size - length
-            end = file_size - 1
-        elif end_str == "":
-            start = int(start_str)
-            end = file_size - 1
-        else:
-            start = int(start_str)
-            end = int(end_str)
-
-    except Exception:
-        raise HTTPException(
-            status_code=416,
-            detail="Invalid Range header",
-            headers={"Content-Range": f"bytes */{file_size}"},
-        )
-
-    if start < 0:
-        start = 0
-
-    if end >= file_size:
-        end = file_size - 1
-
-    if end < start:
-        raise HTTPException(
-            status_code=416,
-            detail="Requested Range Not Satisfiable",
-            headers={"Content-Range": f"bytes */{file_size}"},
-        )
-
-    return start, end
-
-
-def should_probe_request(range_header: str, start: int) -> bool:
-    """
-    Decide whether a stream request should run the live smart-routing probe.
-
-    Session-open and suffixed-range requests still probe (the fastest route
-    matters for first-frame). Mid-file seeks (start > 0) and HEAD requests
-    skip the probe: the historical best-known client is used directly and the
-    per-chunk fallback machinery still rescues on failure.
-    """
-    if bool(range_header) and start > 0:
-        return False
-    return True
-
-
-def _client_route_trusted(client_index: int, target_dc: int) -> bool:
-    """True when (client, DC) recently produced a successful fetch — skip the live probe.
-
-    The probe costs up to SMART_ROUTING_PROBE_TIMEOUT_SEC on a cold route; for
-    repeat opens (same helper already streaming this DC) the historical route is
-    trusted instead so the first frame arrives after a single round-trip.
-    """
-    try:
-        trust_sec = float(getattr(Telegram, "SMART_ROUTING_PROBE_TRUST_SEC", 60.0))
-    except Exception:
-        trust_sec = 60.0
-    if trust_sec <= 0:
-        return False
-    now = time.time()
-    last_seen = client_dc_last_seen.get((int(client_index), int(target_dc or 0)))
-    if last_seen is not None and (now - float(last_seen)) <= trust_sec:
-        return True
-    # DC-level fallback: if ANY helper recently proved this file's DC is
-    # reachable, skip re-probing. The base client itself may simply carry a
-    # colder session — one session handshake is cheaper than 3 fresh probes,
-    # and this closes the fresh-boot gap where the first open's background
-    # probe hasn't finished stamping the base client yet.
-    dc = int(target_dc or 0)
-    if dc > 0:
-        for (_, seen_dc), seen in client_dc_last_seen.items():
-            if int(seen_dc or 0) == dc and (now - float(seen)) <= trust_sec:
-                return True
-    return False
-
-
-async def stream_file_range_with_usage(
-    path: Path | str,
-    start_pos: int,
-    end_pos: int,
-    token: str | None = None,
-    read_size: int = 1024 * 1024,
-):
-    import aiofiles
-
-    remaining = (end_pos - start_pos) + 1
-    pending_usage = 0
-    async with aiofiles.open(path, "rb") as f:
-        await f.seek(start_pos)
-        try:
-            while remaining > 0:
-                chunk = await f.read(min(read_size, remaining))
-                if not chunk:
-                    break
-                remaining -= len(chunk)
-                pending_usage += len(chunk)
-                if token and pending_usage >= 8 * 1024 * 1024:
-                    await db.update_token_usage(token, pending_usage)
-                    pending_usage = 0
-                yield chunk
-        finally:
-            if token and pending_usage > 0:
-                await db.update_token_usage(token, pending_usage)
-
-
-# In-flight first-N-MiB head-cache fills (dedup by cache relpath).
-_first_fill_inflight: set = set()
-# Fill guardrails (2026-10-18 storm): bound concurrent fills process-wide,
-# skip fills while the file's DC feed is measurably starved (the live viewer
-# needs that bandwidth more than the cache does), and abort any single fill
-# that outlives its deadline instead of trickling for minutes.
-_FIRST_FILL_MAX_CONCURRENT = 2
-_FIRST_FILL_DEADLINE_SEC = 90.0
-_FIRST_FILL_MIN_CAP_BPS = 1 * 1024 * 1024
-_fills_active = 0
-
-
-async def _fill_first_cache_head(
-    chat_id: int,
-    msg_id: int,
-    unique_id: str,
-    expected_bytes: int,
-    client_index: int,
-    target_bytes: Optional[int] = None,
-) -> None:
-    """Download the file's head (first expected_bytes) from Telegram to disk.
-
-    Runs fully in the background — a failure never affects the live stream.
-    The prefix file lives under the same LRU-bounded cache root, so the shared
-    DISK_CACHE_MAX_BYTES budget and eviction apply. ``target_bytes`` (runway
-    head-boost) may raise the fill size above the default first-MB window.
-    """
-    global _fills_active
-    rel = first_cache_relpath(chat_id, msg_id, unique_id)
-    if rel in _first_fill_inflight:
-        return
-    if _fills_active >= _FIRST_FILL_MAX_CONCURRENT:
-        return
-    _first_fill_inflight.add(rel)
-    _fills_active += 1
-    try:
-        streamer = get_streamer(client_index)
-        fid = await streamer.get_file_properties(chat_id=chat_id, message_id=msg_id)
-        size = int(getattr(fid, "file_size", 0) or 0)
-        if size <= 0:
-            return
-        dc_id = int(getattr(fid, "dc_id", 0) or 0)
-        # Starved-DC skip: only trust a measurement for the file's OWN DC
-        # (never the global fallback — another DC's speed says nothing about
-        # this one) and only when the DC id is real.
-        if dc_id > 0:
-            _cap = None
-            try:
-                for (_idx, _dc), _mbps in client_dc_avg_mbps.items():
-                    if int(_dc) == dc_id and _mbps and _mbps > 0:
-                        _cap = max(_cap or 0.0, float(_mbps))
-            except Exception:
-                _cap = None
-            if _cap is not None and _cap < _FIRST_FILL_MIN_CAP_BPS:
-                LOGGER.debug(
-                    "First-cache fill skipped chat_id=%s msg_id=%s: DC %s feed cap %.2f MB/s (starved)",
-                    chat_id, msg_id, dc_id, _cap / 1048576.0,
-                )
-                return
-        want = min(int(target_bytes or expected_bytes), size)
-        if want <= 0:
-            return
-        dest = first_cache_abspath(chat_id, msg_id, unique_id)
-        if get_first_cache_available_bytes(dest) >= want:
-            return
-        location = await streamer._get_location(fid)
-        media_session = await streamer._get_media_session(fid)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        tmp = dest.with_suffix(dest.suffix + ".part")
-        try:
-            if tmp.exists():
-                tmp.unlink(missing_ok=True)
-        except Exception:
-            pass
-
-        written = 0
-        chunk_size = 512 * 1024
-        fill_deadline = time.monotonic() + _FIRST_FILL_DEADLINE_SEC
-        try:
-            with open(str(tmp), "wb") as f:
-                while written < want:
-                    if time.monotonic() > fill_deadline:
-                        LOGGER.info(
-                            "First-cache fill deadline reached chat_id=%s msg_id=%s (%s/%s bytes)",
-                            chat_id, msg_id, written, want,
-                        )
-                        break
-                    limit = min(chunk_size, want - written)
-                    data = await streamer._fetch_file_bytes(
-                        media_session,
-                        location,
-                        offset=written,
-                        limit=limit,
-                    )
-                    if not data:
-                        break
-                    f.write(data)
-                    written += len(data)
-            if written == want:
-                tmp.replace(dest)
-                touch_cache_file(dest)
-                LOGGER.info(
-                    "First-cache filled chat_id=%s msg_id=%s (%s bytes)",
-                    chat_id, msg_id, written,
-                )
-                await evict_lru()
-            else:
-                LOGGER.debug("First-cache fill short chat_id=%s msg_id=%s (%s/%s)", chat_id, msg_id, written, want)
-                try:
-                    tmp.unlink(missing_ok=True)
-                except Exception:
-                    pass
-        except Exception as exc:
-            LOGGER.warning("First-cache fill failed chat_id=%s msg_id=%s: %s", chat_id, msg_id, exc)
-            try:
-                tmp.unlink(missing_ok=True)
-            except Exception:
-                pass
-    except Exception as exc:
-        LOGGER.debug("First-cache fill skipped chat_id=%s msg_id=%s: %s", chat_id, msg_id, exc)
-    finally:
-        _first_fill_inflight.discard(rel)
-        _fills_active = max(0, _fills_active - 1)
-
-
-@router.get("/sub/{token}/{id}/{name}")
-async def subtitle_handler(token: str, id: str, name: str, token_data: dict = Depends(verify_token)):
-    enforce_playback_token(token_data)
-    try:
-        decoded = await decode_string(id)
-    except InvalidHash:
-        raise HTTPException(status_code=403, detail="Invalid subtitle token")
-
-    if not isinstance(decoded, dict) or decoded.get("source_type") != "subtitle":
-        raise HTTPException(status_code=400, detail="Invalid subtitle source")
-
-    chat_id = int(f"-100{str(decoded['chat_id']).replace('-100', '')}")
-    msg_id = int(decoded["msg_id"])
-    try:
-        message = await StreamBot.get_messages(chat_id, msg_id)
-        if not message or not (message.document or message.video):
-            raise HTTPException(status_code=404, detail="Subtitle message not found")
-        file_obj = message.document or message.video
-        file_name = getattr(file_obj, "file_name", None) or name or "subtitle.srt"
-        downloaded = await StreamBot.download_media(message, in_memory=True)
-        downloaded.seek(0)
-        data = downloaded.read()
-        try:
-            downloaded.close()
-        except Exception:
-            pass
-        return StreamingResponse(
-            iter([data]),
-            media_type=subtitle_mime_type(file_name),
-            headers={
-                "Content-Disposition": _content_disposition(Path(file_name).name),
-                "Cache-Control": "private, max-age=3600",
-            },
-        )
-    except HTTPException:
-        raise
-    except Exception as exc:
-        LOGGER.error("Subtitle delivery failed chat=%s msg=%s: %s", chat_id, msg_id, exc)
-        raise HTTPException(status_code=502, detail="Subtitle fetch failed")
-
-
-def select_best_client(target_dc: int) -> int:
-    """Pick the best available helper using DC-aware live performance."""
-    if multi_clients:
-        available = [idx for idx in multi_clients.keys() if not is_client_cooled_down(idx, target_dc)]
-        pool = available or list(multi_clients.keys())
-        selected = min(pool, key=lambda idx: smart_client_score(idx, target_dc))
-        LOGGER.debug(
-            "Selected client %s (DC %s) score=%s",
-            selected, client_dc_map.get(selected, "?"), smart_client_score(selected, target_dc),
-        )
-        return selected
-
-    return 0
-
-
-def rank_pool_extras(candidates, target_dc: int) -> list:
-    """Order chunk-pool extras by live route score (DC TTFB/speed, failures).
-
-    The pool previously sorted extras by raw work_loads only, so a client
-    with a slow/jittering route to the file's DC could feed chunks ahead of a
-    faster one (2026-09-20: worst-TTFB client in a DC4 pool). Scores already
-    blend cooldown, same-DC, failure load, and measured DC speed.
-    """
-    try:
-        return sorted(candidates, key=lambda idx: smart_client_score(idx, int(target_dc or 0)))
-    except Exception:
-        return list(candidates)
-
-
-def get_streamer(index: int) -> ByteStreamer:
-    if index == USERBOT_CLIENT_INDEX:
-        if Userbot is None:
-            raise HTTPException(status_code=503, detail="Global Search userbot is not configured")
-        work_loads.setdefault(index, 0)
-        client_failures.setdefault(index, 0)
-        client_avg_mbps.setdefault(index, 0.0)
-        if Userbot not in _streamer_by_client:
-            _streamer_by_client[Userbot] = ByteStreamer(Userbot, index)
-        return _streamer_by_client[Userbot]
-    tg_client = multi_clients[index]
-    if tg_client not in _streamer_by_client:
-        _streamer_by_client[tg_client] = ByteStreamer._instances.get(index) or ByteStreamer(tg_client, index)
-    return _streamer_by_client[tg_client]
-
-
-def select_probe_candidates(target_dc: int, base_index: int) -> list[int]:
-    limit = max(1, min(int(getattr(Telegram, "SMART_ROUTING_PROBE_CLIENTS", 3) or 3), len(multi_clients)))
-    ranked = sorted(
-        [idx for idx in multi_clients.keys() if not is_client_cooled_down(idx, target_dc)],
-        key=lambda idx: smart_client_score(idx, target_dc),
-    )
-    if not ranked:
-        ranked = sorted(multi_clients.keys(), key=lambda idx: smart_client_score(idx, target_dc))
-    candidates = []
-    if base_index in multi_clients and not is_client_cooled_down(base_index, target_dc):
-        candidates.append(base_index)
-    for idx in ranked:
-        if idx not in candidates:
-            candidates.append(idx)
-        if len(candidates) >= limit:
-            break
-    return candidates
-
-
-async def choose_smart_client(
-    request: Request,
-    chat_id: int,
-    msg_id: int,
-    target_dc: int,
-    base_index: int,
-    probe_offset: int,
-) -> tuple[int, ByteStreamer, FileId, list[dict]]:
-    streamer = get_streamer(base_index)
-    file_id = await streamer.get_file_properties(chat_id=chat_id, message_id=msg_id)
-
-    if (
-        request.method == "HEAD"
-        or not getattr(Telegram, "SMART_ROUTING_ENABLED", True)
-        or not getattr(Telegram, "SMART_ROUTING_PROBE_ENABLED", True)
-        or len(multi_clients) <= 1
-    ):
-        await streamer._get_media_session(file_id)
-        return base_index, streamer, file_id, []
-
-    probe_size = int(getattr(Telegram, "SMART_ROUTING_PROBE_BYTES", 32768) or 32768)
-    probe_timeout = float(getattr(Telegram, "SMART_ROUTING_PROBE_TIMEOUT_SEC", 4.0) or 4.0)
-    candidates = select_probe_candidates(target_dc or getattr(file_id, "dc_id", 0), base_index)
-
-    async def _probe(idx: int) -> dict:
-        candidate_streamer = get_streamer(idx)
-        result = await candidate_streamer.probe_file(
-            chat_id=chat_id,
-            message_id=msg_id,
-            offset=probe_offset,
-            limit=probe_size,
-            timeout=probe_timeout,
-        )
-        if not result.get("ok"):
-            record_route_failure(
-                idx,
-                target_dc,
-                result.get("error") or "probe_failed",
-                stream_id=None,
-                offset=probe_offset,
-                attempt=1,
-            )
-        return result
-
-    probe_results = await asyncio.gather(*[_probe(idx) for idx in candidates], return_exceptions=True)
-    clean_results = []
-    for idx, result in zip(candidates, probe_results):
-        if isinstance(result, Exception):
-            record_route_failure(
-                idx,
-                target_dc,
-                f"probe_exception:{type(result).__name__}",
-                stream_id=None,
-                offset=probe_offset,
-                attempt=1,
-            )
-            clean_results.append({"client_index": idx, "ok": False, "error": str(result)})
-        else:
-            clean_results.append(result)
-
-    ok_results = [r for r in clean_results if r.get("ok") and r.get("file_id") is not None]
-    if not ok_results:
-        LOGGER.warning("Smart routing probe found no usable helper for msg=%s dc=%s", msg_id, target_dc)
-        await streamer._get_media_session(file_id)
-        return base_index, streamer, file_id, clean_results
-
-    # A successful probe is itself proof the (client, DC) route works, so stamp
-    # every probed helper as recently-seen. Without this the trust window only
-    # knows about the client that actually streamed chunks, which is rarely the
-    # base client picked on the next open — so repeat opens kept re-probing.
-    now = time.time()
-    for r in ok_results:
-        try:
-            client_dc_last_seen[(int(r["client_index"]), int(target_dc or 0))] = now
-        except Exception:
-            pass
-
-    best = min(
-        ok_results,
-        key=lambda r: (
-            float(r.get("ttfb_sec") or 999.0),
-            -float(r.get("mbps") or 0.0),
-            work_loads.get(int(r.get("client_index")), 0),
-        ),
-    )
-    best_index = int(best["client_index"])
-    best_streamer = get_streamer(best_index)
-    LOGGER.info(
-        "Smart routing selected client=%s target_dc=%s ttfb=%.3fs probe_mibps=%.3f candidates=%s",
-        best_index,
-        best.get("target_dc") or target_dc,
-        float(best.get("ttfb_sec") or 0.0),
-        float(best.get("mbps") or 0.0),
-        [
-            {
-                "client": r.get("client_index"),
-                "ok": r.get("ok"),
-                "ttfb": round(float(r.get("ttfb_sec") or 0.0), 3) if r.get("ttfb_sec") else None,
-                "mibps": round(float(r.get("mbps") or 0.0), 3) if r.get("mbps") else None,
-            }
-            for r in clean_results
-        ],
-    )
-    return best_index, best_streamer, best["file_id"], clean_results
-
-
-async def decay_client_failures() -> None:
-    """Every 5 minutes reduce each client's failure count by 1 (floor 0).
-
-    This lets bots self-recover after a temporary DC issue without manual
-    intervention.  The coroutine is started once as a background task on
-    first import.
-    """
-    while True:
-        await asyncio.sleep(300)  # 5 minutes
-        for k in list(client_failures):
-            if client_failures.get(k, 0) > 0:
-                client_failures[k] = max(0, client_failures[k] - 1)
-                LOGGER.debug("Failure decay: client %s failures → %s", k, client_failures[k])
-        now = time.time()
-        for k in list(client_cooldowns):
-            if float(client_cooldowns.get(k) or 0.0) <= now:
-                client_cooldowns.pop(k, None)
-        for k in list(client_dc_cooldowns):
-            if float(client_dc_cooldowns.get(k) or 0.0) <= now:
-                client_dc_cooldowns.pop(k, None)
-
-
-def get_mem_available_mb() -> int | None:
-    try:
-        with open("/proc/meminfo", "r", encoding="utf-8") as f:
-            for line in f:
-                if line.startswith("MemAvailable:"):
-                    return int(int(line.split()[1]) / 1024)
-    except Exception:
-        return None
-    return None
-
-
-def count_active_telegram_streams() -> int:
-    return sum(1 for info in ACTIVE_STREAMS.values() if info.get("status", "active") == "active")
-
-
-def get_configured_stream_concurrency() -> tuple[int, int]:
-    """Return (prefetch, parallelism) from env-backed Telegram config."""
-    prefetch = max(1, int(getattr(Telegram, "PRE_FETCH", 1) or 1))
-    parallelism = max(1, int(getattr(Telegram, "PARALLEL", 1) or 1))
-    return prefetch, parallelism
-
-
-def select_telegram_chunk_size(range_header: str | None, start: int = 0, req_length: int | None = None) -> int:
-    """Use smaller chunks for probe/seek requests and 1 MB for full streams."""
-    if range_header:
-        ramp_up_kb = max(64, int(getattr(Telegram, "STREAM_RAMP_UP_CHUNK_KB", 256) or 256))
-        if start == 0 and req_length is not None and req_length <= ramp_up_kb * 1024:
-            return ramp_up_kb * 1024
-        return 512 * 1024
-    return ByteStreamer.CHUNK_SIZE
-
-
-def choose_effective_prefetch(
-    configured_prefetch: int,
-    configured_parallelism: int,
-    *,
-    file_size: int,
-    request_length: int,
-    active_streams: int,
-    mem_available_mb: int | None,
-) -> tuple[int, int, str]:
-    prefetch = max(1, int(configured_prefetch or 1))
-    parallelism = max(1, int(configured_parallelism or 1))
-
-    if not getattr(Telegram, "ADAPTIVE_PREFETCH_ENABLED", True):
-        return prefetch, parallelism, "disabled"
-
-    low_mem_limit = int(getattr(Telegram, "ADAPTIVE_PREFETCH_LOW_MEM_MB", 150) or 150)
-    multi_limit = int(getattr(Telegram, "ADAPTIVE_PREFETCH_MULTI_STREAM_THRESHOLD", 2) or 2)
-    small_req = int(getattr(Telegram, "ADAPTIVE_PREFETCH_SMALL_REQUEST_BYTES", 16 * 1024 * 1024) or 16 * 1024 * 1024)
-    small_file = int(getattr(Telegram, "ADAPTIVE_PREFETCH_SMALL_FILE_BYTES", 64 * 1024 * 1024) or 64 * 1024 * 1024)
-
-    if mem_available_mb is not None and mem_available_mb < low_mem_limit:
-        return min(prefetch, 1), min(parallelism, 1), f"low_mem:{mem_available_mb}mb"
-
-    if request_length <= small_req or file_size <= small_file:
-        return min(prefetch, 1), min(parallelism, 1), "small_request"
-
-    if active_streams >= multi_limit:
-        return min(prefetch, 2), min(parallelism, 2), f"multi_stream:{active_streams}"
-
-    return prefetch, parallelism, "healthy"
-
-
-
-async def track_usage_from_stats(stream_id: str, token: str, token_data: dict):
-    await asyncio.sleep(2)
-    
-    limits = token_data.get("limits", {}) if token_data else {}
-    usage = token_data.get("usage", {}) if token_data else {}
-    
-    daily_limit_gb = limits.get("daily_limit_gb")
-    monthly_limit_gb = limits.get("monthly_limit_gb")
-    
-    initial_daily_bytes = usage.get("daily", {}).get("bytes", 0)
-    initial_monthly_bytes = usage.get("monthly", {}).get("bytes", 0)
-    
-    last_tracked_bytes = 0
-    update_interval = 10
-    
-    try:
-        while True:
-            await asyncio.sleep(update_interval)
-            stream_info = ACTIVE_STREAMS.get(stream_id)
-            if not stream_info:
-                for rec in RECENT_STREAMS:
-                    if rec.get("stream_id") == stream_id:
-                        final_bytes = rec.get("total_bytes", 0)
-                        delta = final_bytes - last_tracked_bytes
-                        if delta > 0:
-                            try:
-                                await db.update_token_usage(token, delta)
-                                LOGGER.debug(f"Final usage update for {stream_id}: {delta} bytes")
-                            except Exception as e:
-                                LOGGER.error(f"Final usage update failed: {e}")
-                        break
-                return
-            
-            current_bytes = stream_info.get("total_bytes", 0)
-            delta = current_bytes - last_tracked_bytes
-            
-            if delta > 0:
-                try:
-                    await db.update_token_usage(token, delta)
-                    last_tracked_bytes = current_bytes
-                    LOGGER.debug(f"Updated usage for {stream_id}: +{delta} bytes (total: {current_bytes})")
-                except Exception as e:
-                    LOGGER.error(f"Periodic usage update failed: {e}")
-            
-            # Check limits (don't stop stream, just log - client manages connection)
-            if daily_limit_gb and daily_limit_gb > 0:
-                current_daily_gb = (initial_daily_bytes + current_bytes) / (1024 ** 3)
-                if current_daily_gb >= daily_limit_gb:
-                    LOGGER.debug(f"Daily limit reached for token, stream {stream_id} may be blocked by verify_token")
-            
-            if monthly_limit_gb and monthly_limit_gb > 0:
-                current_monthly_gb = (initial_monthly_bytes + current_bytes) / (1024 ** 3)
-                if current_monthly_gb >= monthly_limit_gb:
-                    LOGGER.debug(f"Monthly limit reached for token, stream {stream_id} may be blocked by verify_token")
-                    
-    except asyncio.CancelledError:
-        stream_info = ACTIVE_STREAMS.get(stream_id)
-        if stream_info:
-            current_bytes = stream_info.get("total_bytes", 0)
-            delta = current_bytes - last_tracked_bytes
-            if delta > 0:
-                try:
-                    await db.update_token_usage(token, delta)
-                    LOGGER.info(f"Cancelled - final update for {stream_id}: {delta} bytes")
-                except Exception as e:
-                    LOGGER.error(f"Cancelled usage update failed: {e}")
-
-
-@router.get("/downloaded/{token}/{id}/{name}")
-@router.head("/downloaded/{token}/{id}/{name}")
-async def downloaded_torrent_stream_handler(
-    request: Request,
-    token: str,
-    id: str,
-    name: str,
-    token_data: dict = Depends(verify_token),
-):
-    enforce_playback_token(token_data)
-    decoded = await decode_string(id)
-    if decoded.get("source_type") not in {"downloaded_torrent", "local_vps"}:
-        raise HTTPException(status_code=400, detail="Invalid downloaded stream id")
-
-    rel_path = decoded.get("rel_path")
-    if not rel_path:
-        raise HTTPException(status_code=400, detail="Missing downloaded file path")
-
-    try:
-        file_path = safe_download_file_path(download_root_dir(), rel_path)
-    except ValueError:
-        raise HTTPException(status_code=400, detail="Invalid downloaded file path")
-
-    if not file_path.exists() or not file_path.is_file():
-        raise HTTPException(status_code=404, detail="Downloaded file not found")
-
-    file_size = file_path.stat().st_size
-    range_header = request.headers.get("Range", "")
-    start, end = parse_range_header(range_header, file_size)
-    req_length = end - start + 1
-
-    file_name = Path(str(decoded.get("name") or file_path.name)).name or file_path.name
-    mime_type = guess_mime_type(file_path)
-
-    # Insights: log nginx/streamed file plays — previously a blind spot for
-    # downloaded_torrent / local_vps titles. GET only (HEAD probes skipped);
-    # completion for these records comes from the requested range end.
-    if getattr(request, "method", "GET") != "HEAD":
-        _dl_nginx = bool(getattr(Telegram, "NGINX_DOWNLOAD_ACCEL_REDIRECT_ENABLED", True))
-        _dl_headers = getattr(request, "headers", {}) or {}
-        _dl_client = getattr(request, "client", None)
-        _dl_meta = {
-            "request_path": str(getattr(getattr(request, "url", None), "path", "") or ""),
-            "request_range": range_header or None,
-            "request_start": start,
-            "request_end": end,
-            "request_length": req_length,
-            "client_host": getattr(_dl_client, "host", None),
-            "file_size": file_size,
-            "user_agent": _dl_headers.get("user-agent"),
-            "title": file_name,
-            "filename": file_name,
-            "source_type": str(decoded.get("source_type") or "downloaded_torrent"),
-            "token": token,
-            "token_user_id": token_data.get("user_id") if token_data else None,
-            "user_name": token_data.get("name", "Unknown") if token_data else "Unknown",
-        }
-        try:
-            enrich_stream_meta(_dl_meta, request=request, token=token, stream_id_hash=id)
-        except Exception:
-            pass
-        try:
-            asyncio.create_task(
-                db.log_stream_stats(
-                    {
-                        "stream_id": secrets.token_hex(8),
-                        "msg_id": None,
-                        "chat_id": None,
-                        "dc_id": None,
-                        "client_index": None,
-                        "file_size": file_size,
-                        "total_bytes": 0 if _dl_nginx else req_length,
-                        "duration": 0.0,
-                        "avg_mbps": 0.0,
-                        "peak_mbps": 0.0,
-                        "status": "finished",
-                        "parallelism": 0,
-                        "chunk_size": 0,
-                        "ttfb_sec": 0.0,
-                        "chunk_timeouts": 0,
-                        "chunk_errors": 0,
-                        "fallback_chunks": 0,
-                        "zero_pad_chunks": 0,
-                        "cached": True,
-                        "served_via": "nginx" if _dl_nginx else "nginx_stream",
-                        "usage_accounted": False,
-                        "meta": _dl_meta,
-                    }
-                )
-            )
-        except Exception:
-            pass
-
-    headers = {
-        "Content-Type": mime_type,
-        "Content-Disposition": _content_disposition(file_name),
-        "Accept-Ranges": "bytes",
-        "Cache-Control": "public, max-age=3600",
-        "Access-Control-Allow-Origin": "*",
-        "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges",
-    }
-
-    from fastapi.responses import Response as PlainResponse
-
-    if getattr(Telegram, "NGINX_DOWNLOAD_ACCEL_REDIRECT_ENABLED", True):
-        # Nginx sends the body after this internal redirect. Counting the full
-        # requested range here overcounts badly when players request "bytes=N-"
-        # and disconnect before reading the rest of a large file.
-        # Do not set Content-Length/Content-Range here: this response has no
-        # app body, and h11 will reject a non-zero declared length before nginx
-        # can serve the redirected file.
-        headers["X-Accel-Redirect"] = nginx_download_redirect_uri(rel_path)
-        return PlainResponse(status_code=200, headers=headers)
-
-    if range_header:
-        headers["Content-Range"] = f"bytes {start}-{end}/{file_size}"
-    if range_header or request.method == "HEAD":
-        headers["Content-Length"] = str(req_length)
-
-    if request.method == "HEAD":
-        return PlainResponse(status_code=206 if range_header else 200, headers=headers)
-
-    return StreamingResponse(
-        stream_file_range_with_usage(file_path, start, end, token),
-        headers=headers,
-        status_code=206 if range_header else 200,
-        media_type=mime_type,
-    )
-
-
-#----- Serve a Telegram video/document thumbnail (public artwork source)
-_thumb_cache: Dict[str, tuple] = {}
-_THUMB_CACHE_TTL = 3600
-_THUMB_CACHE_MAX = 128  # ~a few MB of JPEG bytes; it holds image data, so bound it
-
-
-def _prune_thumb_cache() -> None:
-    if len(_thumb_cache) <= _THUMB_CACHE_MAX:
-        return
-    now = time.time()
-    for key in [k for k, v in _thumb_cache.items() if now >= v[1]]:
-        _thumb_cache.pop(key, None)
-    overflow = len(_thumb_cache) - _THUMB_CACHE_MAX
-    if overflow > 0:
-        oldest = sorted(_thumb_cache.items(), key=lambda kv: kv[1][1])[:overflow]
-        for key, _ in oldest:
-            _thumb_cache.pop(key, None)
-
-
-@router.get("/thumb/{id}")
-async def thumb_handler(id: str):
-    import time as _time
-    from fastapi.responses import Response as _ThumbResponse
-
-    now = _time.time()
-    cached = _thumb_cache.get(id)
-    if cached and now < cached[1]:
-        data = cached[0]
-    else:
-        try:
-            decoded = await decode_string(id)
-            chat_id = int(f"-100{decoded['chat_id']}")
-            msg_id = int(decoded["msg_id"])
-        except Exception:
-            raise HTTPException(status_code=400, detail="Invalid thumbnail id")
-        if not multi_clients:
-            raise HTTPException(status_code=503, detail="No client available")
-        tg_client = multi_clients[select_best_client(0)]
-        try:
-            message = await tg_client.get_messages(chat_id, msg_id)
-            media = getattr(message, "video", None) or getattr(message, "document", None)
-            thumbs = getattr(media, "thumbs", None) if media else None
-            if not thumbs:
-                raise HTTPException(status_code=404, detail="No thumbnail")
-            buf = await tg_client.download_media(thumbs[-1].file_id, in_memory=True)
-            data = buf.getvalue()
-        except HTTPException:
-            raise
-        except Exception as e:
-            LOGGER.warning(f"[THUMB] fetch failed for {id}: {e}")
-            raise HTTPException(status_code=404, detail="Thumbnail unavailable")
-        _thumb_cache[id] = (data, now + _THUMB_CACHE_TTL)
-        _prune_thumb_cache()
-
-    return _ThumbResponse(
-        content=data,
-        media_type="image/jpeg",
-        headers={"Cache-Control": "public, max-age=86400", "Access-Control-Allow-Origin": "*"},
-    )
+router.add_api_route("/sub/{token}/{id}/{name}", subtitle_handler, methods=["GET"])
+router.add_api_route("/downloaded/{token}/{id}/{name}", downloaded_torrent_stream_handler, methods=["GET", "HEAD"])
+router.add_api_route("/thumb/{id}", thumb_handler, methods=["GET"])
 
 
 @router.get("/dl/{token}/{id}/{name}")
@@ -986,9 +152,12 @@ async def stream_handler(
     token: str,
     id: str,
     name: str,
+    exp: Optional[int] = None,
+    sig: Optional[str] = None,
     token_data: dict = Depends(verify_token),
 ):
     enforce_playback_token(token_data)
+    verify_stream_signature_if_present(token, id, exp=exp, sig=sig)
     asyncio.create_task(record_stream_start(
         token,
         token_data.get("name") or "Unknown",
@@ -1192,134 +361,6 @@ async def virtual_media_streamer(
         media_type=mime_type,
     )
 
-#----- Read a byte range from the concatenated virtual parts into memory
-async def _read_virtual_range(parts, start, length, streamer, request, client_index=USERBOT_CLIENT_INDEX, parallelism=1, prefetch_count=1):
-    buf = bytearray()
-    gen = virtual_stream_generator(
-        parts=parts, start=start, end=start + length - 1, chunk_size=1024 * 1024,
-        streamer=streamer, client_index=client_index, request=request,
-        meta={"title": "zip-index", "user_name": "system", "token": ""},
-        stream_id=secrets.token_hex(6), parallelism=parallelism, prefetch_count=prefetch_count,
-    )
-    try:
-        async for chunk in gen:
-            buf.extend(chunk)
-            if len(buf) >= length:
-                break
-    finally:
-        await gen.aclose()
-    return bytes(buf[:length])
-
-
-#----- Stream a split ZIP archive (.zip.001/.002 ...) as its inner video, with seeking.
-#----- Only STORED (uncompressed) archives are seekable; the inner file bytes are served
-#----- directly at their offset inside the concatenated zip (no stream-unzip needed).
-async def _zip_media_streamer(request, parts_payload, token, token_data, stream_id_hash, streamer, client_index, parallelism=None, prefetch_count=None):
-    if streamer is None:
-        raise HTTPException(status_code=503, detail="ZIP streaming is unavailable (no client/session)")
-
-    parts, zip_size = await resolve_virtual_parts(parts_payload, streamer)
-    if not parts or zip_size <= 0:
-        raise HTTPException(status_code=404, detail="Split archive parts not accessible")
-
-    async def _read(off, length):
-        return await _read_virtual_range(parts, off, length, streamer, request, client_index, parallelism or 1, prefetch_count or 1)
-
-    entry = await resolve_zip_entry(_read, zip_size)
-    if not entry:
-        raise HTTPException(status_code=415, detail="Unreadable or incomplete split archive")
-    if entry["method"] != 0:
-        raise HTTPException(
-            status_code=415,
-            detail="This archive is compressed; only stored (uncompressed) ZIP archives can be seek-streamed.",
-        )
-
-    inner_size = entry["size"]
-    data_offset = entry["data_offset"]
-    if inner_size <= 0 or data_offset + inner_size > zip_size:
-        raise HTTPException(status_code=415, detail="Split archive has an unexpected layout")
-
-    range_header = request.headers.get("Range", "")
-    start, end = parse_range_header(range_header, inner_size)
-    req_length = end - start + 1
-    stream_id = secrets.token_hex(8)
-
-    if parallelism is None or prefetch_count is None:
-        configured_prefetch, configured_parallelism = get_configured_stream_concurrency()
-        active_streams = count_active_telegram_streams()
-        mem_available_mb = get_mem_available_mb()
-        prefetch_count, parallelism, _prefetch_reason = choose_effective_prefetch(
-            configured_prefetch,
-            configured_parallelism,
-            file_size=inner_size,
-            request_length=req_length,
-            active_streams=active_streams,
-            mem_available_mb=mem_available_mb,
-        )
-
-    from urllib.parse import unquote
-
-    inner_name = (entry.get("name") or "").split("/")[-1] or unquote(request.path_params.get("name", "")) or "video.mkv"
-    mime_type = resolve_video_mime_type(inner_name) or "video/x-matroska"
-
-    db_title = await db.get_title_by_stream_id(stream_id_hash) if stream_id_hash else None
-    final_title = db_title if db_title else inner_name
-
-    meta = {
-        "request_path": str(request.url.path),
-        "request_range": range_header or None,
-        "request_start": start,
-        "request_end": end,
-        "request_length": req_length,
-        "client_host": request.client.host if request.client else None,
-        "title": final_title,
-        "filename": inner_name,
-        "source_type": "zip_parts",
-        "token": token,
-        "token_user_id": token_data.get("user_id") if token_data else None,
-        "zip_parts": len(parts),
-        "user_name": token_data.get("name", "Unknown") if token_data else "Unknown",
-    }
-    _first_part = (parts[0] if parts else {}) or {}
-    enrich_stream_meta(
-        meta,
-        request=request,
-        token=token,
-        stream_id_hash=stream_id_hash,
-        media_identity=await resolve_media_identity(
-            _first_part.get("chat_id"), _first_part.get("msg_id")
-        ),
-    )
-
-    from fastapi.responses import Response as PlainResponse
-
-    headers = {
-        "Content-Type": mime_type,
-        "Content-Disposition": _content_disposition(inner_name),
-        "Accept-Ranges": "bytes",
-        "Cache-Control": "public, max-age=3600",
-        "Access-Control-Allow-Origin": "*",
-        "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges",
-    }
-    if range_header:
-        headers["Content-Range"] = f"bytes {start}-{end}/{inner_size}"
-        status = 206
-    else:
-        status = 200
-
-    if request.method == "HEAD":
-        headers["Content-Length"] = str(req_length)
-        return PlainResponse(status_code=status, headers=headers)
-
-    body_gen = virtual_stream_generator(
-        parts=parts, start=data_offset + start, end=data_offset + end, chunk_size=select_telegram_chunk_size(range_header),
-        streamer=streamer, client_index=client_index, request=request, meta=meta,
-        stream_id=stream_id, parallelism=parallelism, prefetch_count=prefetch_count,
-    )
-    asyncio.create_task(track_usage_from_stats(stream_id, token, token_data))
-    return StreamingResponse(body_gen, headers=headers, status_code=status, media_type=mime_type)
-
-
 #----- ZIP split from Global Search (streamed via the Userbot session)
 async def global_zip_media_streamer(request: Request, parts_payload: list, token: str, token_data: dict = None, stream_id_hash: str = None):
     if Userbot is None:
@@ -1338,23 +379,6 @@ async def db_zip_media_streamer(request: Request, parts_payload: list, token: st
         request, parts_payload, token, token_data, stream_id_hash,
         streamer, index, None, None,
     )
-
-def _dc_feed_capacity_bps(target_dc: int) -> Optional[float]:
-    """Best measured sustained feed speed (bytes/sec) for a DC, else global best."""
-    try:
-        best: Optional[float] = None
-        for (_idx, dc), mbps in client_dc_avg_mbps.items():
-            if int(dc) == int(target_dc) and mbps and mbps > 0:
-                best = max(best or 0.0, float(mbps))
-        if best is None:
-            vals = [float(v) for v in client_avg_mbps.values() if v and v > 0]
-            best = max(vals) if vals else None
-        if best is None or best <= 0:
-            return None
-        return best * 1024 * 1024
-    except Exception:
-        return None
-
 
 async def media_streamer(
     request: Request,
@@ -1407,22 +431,28 @@ async def media_streamer(
     head_fill_bytes: Optional[int] = None
     bitrate_bps: Optional[float] = None
     try:
-        if bool(getattr(Telegram, "RUNWAY_PREFETCH_ENABLED", True)) and chat_id and msg_id:
+        runway_on = bool(getattr(Telegram, "RUNWAY_PREFETCH_ENABLED", True))
+        hint_on = bool(getattr(Telegram, "STREAM_BITRATE_HINT_ENABLED", False))
+        if (runway_on or hint_on) and chat_id and msg_id:
             _idx = await media_index.get_media_index(chat_id, msg_id)
-            if _idx is not None and _idx.duration_sec:
-                bitrate_bps = float(file_size) / float(_idx.duration_sec)
-                _feed_cap = _dc_feed_capacity_bps(int(target_dc or real_dc or 0))
-                if _feed_cap and bitrate_bps * 1.3 > _feed_cap:
-                    starved_bitrate = True
-                    _boost_mb = min(
-                        float(getattr(Telegram, "RUNWAY_HEAD_BOOST_MAX_MB", 60) or 60),
-                        max(first_cache_bytes() / 1048576.0, (bitrate_bps * 30.0) / 1048576.0),
-                    )
-                    head_fill_bytes = int(_boost_mb * 1024 * 1024)
-                    LOGGER.info(
-                        "Runway guard: starved bitrate %.2f MB/s vs feed cap %.2f MB/s — head boost to %.0f MB",
-                        bitrate_bps / 1048576.0, _feed_cap / 1048576.0, _boost_mb,
-                    )
+            _dur = float(_idx.duration_sec) if (_idx is not None and _idx.duration_sec) else None
+            if _dur is None:
+                _dur = await media_index.get_persisted_duration_sec(chat_id, msg_id)
+            if _dur and _dur > 0:
+                bitrate_bps = float(file_size) / float(_dur)
+                if runway_on:
+                    _feed_cap = _dc_feed_capacity_bps(int(target_dc or real_dc or 0))
+                    if _feed_cap and bitrate_bps * 1.3 > _feed_cap:
+                        starved_bitrate = True
+                        _boost_mb = min(
+                            float(getattr(Telegram, "RUNWAY_HEAD_BOOST_MAX_MB", 60) or 60),
+                            max(first_cache_bytes() / 1048576.0, (bitrate_bps * 30.0) / 1048576.0),
+                        )
+                        head_fill_bytes = int(_boost_mb * 1024 * 1024)
+                        LOGGER.info(
+                            "Runway guard: starved bitrate %.2f MB/s vs feed cap %.2f MB/s — head boost to %.0f MB",
+                            bitrate_bps / 1048576.0, _feed_cap / 1048576.0, _boost_mb,
+                        )
     except Exception as exc:
         LOGGER.debug("Runway guard skipped: %s", exc)
 
@@ -1431,7 +461,7 @@ async def media_streamer(
     # ------------------------------------------------------------------
     if bool(getattr(Telegram, "TELEGRAM_TAIL_CACHE_ENABLED", True)) and file_size > 524288 and chat_id and msg_id:
         tail_cache_kb = max(64, int(getattr(Telegram, "TELEGRAM_TAIL_CACHE_SIZE_KB", 256) or 256))
-        tail_threshold = max(0, file_size - tail_cache_kb * 1024)
+        tail_threshold = max(0, file_size - max(tail_cache_kb * 1024, 2 * 1024 * 1024))
         if start >= tail_threshold:
             cached_tail = await TAIL_CACHE.get_tail(chat_id, msg_id, start, req_length)
             if cached_tail is not None and len(cached_tail) == req_length:
@@ -1479,11 +509,14 @@ async def media_streamer(
     # ------------------------------------------------------------------
     # First-MB Disk Cache hit path (Tier 2 fast-start from NVMe disk)
     # ------------------------------------------------------------------
+    first_cache_hit = False
+    first_cache_fill = False
     unique_id = getattr(file_id, "unique_id", None) or ""
     if first_cache_enabled() and start < first_cache_bytes() and unique_id:
         fc_bytes = min(first_cache_bytes(), file_size)
         fc_path = first_cache_abspath(chat_id, msg_id, unique_id)
         if end < fc_bytes and get_first_cache_available_bytes(fc_path) >= fc_bytes:
+            first_cache_hit = True
             touch_cache_file(fc_path)
             LOGGER.info("FirstDiskCache HIT (%s, %s) range=%s-%s len=%d", chat_id, msg_id, start, end, req_length)
             from fastapi.responses import Response as PlainResponse
@@ -1511,6 +544,7 @@ async def media_streamer(
         elif start == 0:
             # Populate Tier 2 NVMe disk in background while Tier 1 RAM serves Chunk 0.
             # A runway head-boost raises the fill target for starved-bitrate files.
+            first_cache_fill = True
             asyncio.create_task(
                 _fill_first_cache_head(
                     chat_id, msg_id, unique_id, int(fc_bytes), base_index,
@@ -1523,25 +557,42 @@ async def media_streamer(
     # disk, zero MTProto calls). Chunks delivered by any earlier stream of
     # this file were persisted to a sparse range file.
     # ------------------------------------------------------------------
-    if spill_cache.spill_enabled() and unique_id and chat_id and msg_id and req_length <= 8 * 1024 * 1024:
+    if spill_cache.spill_enabled() and unique_id and chat_id and msg_id:
         try:
-            spilled = await spill_cache.read_spilled(chat_id, msg_id, unique_id, start, req_length)
-            if spilled is not None and len(spilled) == req_length:
-                LOGGER.info("SpillCache HIT (%s, %s) range=%s-%s len=%d", chat_id, msg_id, start, end, req_length)
+            if nginx_accel_enabled() and await spill_cache.is_range_covered(chat_id, msg_id, unique_id, start, end + 1):
+                LOGGER.info("SpillCache X-Accel HIT (%s, %s) range=%s-%s len=%d", chat_id, msg_id, start, end, req_length)
                 from fastapi.responses import Response as PlainResponse
+                accel_headers = {
+                    "Content-Type": mime_type,
+                    "Content-Disposition": _content_disposition(file_name),
+                    "Accept-Ranges": "bytes",
+                    "Cache-Control": "public, max-age=3600",
+                    "Access-Control-Allow-Origin": "*",
+                    "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges",
+                    "X-Accel-Redirect": spill_cache.range_redirect_uri(chat_id, msg_id, unique_id),
+                }
                 return PlainResponse(
-                    content=spilled,
-                    status_code=206,
-                    headers={
-                        "Content-Range": f"bytes {start}-{end}/{file_size}",
-                        "Content-Length": str(len(spilled)),
-                        "Content-Type": mime_type,
-                        "Accept-Ranges": "bytes",
-                        "Content-Disposition": _content_disposition(file_name),
-                        "Access-Control-Allow-Origin": "*",
-                        "Access-Control-Expose-Headers": "Content-Range, Content-Length, Accept-Ranges",
-                    },
+                    status_code=206 if range_header else 200,
+                    headers=accel_headers,
                 )
+            if req_length <= 8 * 1024 * 1024:
+                spilled = await spill_cache.read_spilled(chat_id, msg_id, unique_id, start, req_length)
+                if spilled is not None and len(spilled) == req_length:
+                    LOGGER.info("SpillCache HIT (%s, %s) range=%s-%s len=%d", chat_id, msg_id, start, end, req_length)
+                    from fastapi.responses import Response as PlainResponse
+                    return PlainResponse(
+                        content=spilled,
+                        status_code=206,
+                        headers={
+                            "Content-Range": f"bytes {start}-{end}/{file_size}",
+                            "Content-Length": str(len(spilled)),
+                            "Content-Type": mime_type,
+                            "Accept-Ranges": "bytes",
+                            "Content-Disposition": _content_disposition(file_name),
+                            "Access-Control-Allow-Origin": "*",
+                            "Access-Control-Expose-Headers": "Content-Range, Content-Length, Accept-Ranges",
+                        },
+                    )
         except Exception as exc:
             LOGGER.debug("SpillCache read skipped: %s", exc)
 
@@ -1614,6 +665,9 @@ async def media_streamer(
     if probe_decision != "probe":
         index, streamer, probe_results = base_index, base_streamer, []
     else:
+        if request is not None and await request.is_disconnected():
+            LOGGER.debug("Client disconnected before smart-routing probe for (%s, %s)", chat_id, msg_id)
+            raise HTTPException(status_code=499, detail="Client disconnected")
         overlap_sec = max(0.0, float(getattr(Telegram, "SMART_ROUTING_PROBE_OVERLAP_SEC", 0.4) or 0.4))
 
         async def _choose_with_overlap() -> tuple:
@@ -1788,90 +842,6 @@ async def media_streamer(
                 )
         except Exception as e:
             LOGGER.debug("Disk cache lookup failed: %s", e)
-
-    # ------------------------------------------------------------------
-    # Fast-start head cache (first N MiB on disk, LRU-bounded) — optional
-    # ------------------------------------------------------------------
-    # Serves only requests fully inside the cached head; anything beyond falls
-    # through to Telegram. A completed head is byte-identical (exact-size match)
-    # and starts the opening of repeat streams from local disk.
-    first_cache_hit = False
-    first_cache_fill = False
-    try:
-        if first_cache_enabled() and start < first_cache_bytes():
-            unique_id = getattr(file_id, "unique_id", None) or ""
-            if unique_id:
-                fc_bytes = min(first_cache_bytes(), file_size)
-                fc_path = first_cache_abspath(chat_id, msg_id, unique_id)
-                if end < fc_bytes and get_first_cache_available_bytes(fc_path) >= fc_bytes:
-                    first_cache_hit = True
-                    touch_cache_file(fc_path)
-
-                    asyncio.create_task(
-                        db.log_stream_stats(
-                            {
-                                "stream_id": stream_id,
-                                "msg_id": msg_id,
-                                "chat_id": chat_id,
-                                "dc_id": file_id.dc_id,
-                                "client_index": index,
-                                "file_size": file_size,
-                                "total_bytes": req_length,
-                                "duration": 0.0,
-                                "avg_mbps": 0.0,
-                                "peak_mbps": 0.0,
-                                "status": "finished",
-                                "parallelism": 0,
-                                "chunk_size": 0,
-                                "ttfb_sec": 0.0,
-                                "chunk_timeouts": 0,
-                                "chunk_errors": 0,
-                                "fallback_chunks": 0,
-                                "zero_pad_chunks": 0,
-                                "cached": True,
-                                "served_via": "head_cache",
-                                "usage_accounted": True,
-                                "meta": meta,
-                            }
-                        )
-                    )
-
-                    from fastapi.responses import Response as PlainResponse
-
-                    headers = {
-                        "Content-Type": mime_type,
-                        "Content-Disposition": _content_disposition(file_name),
-                        "Accept-Ranges": "bytes",
-                        "Cache-Control": "public, max-age=3600",
-                        "Access-Control-Allow-Origin": "*",
-                        "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges",
-                    }
-                    if range_header:
-                        headers["Content-Range"] = f"bytes {start}-{end}/{file_size}"
-                    if range_header or request.method == "HEAD":
-                        headers["Content-Length"] = str(req_length)
-
-                    if request.method == "HEAD":
-                        return PlainResponse(status_code=206 if range_header else 200, headers=headers)
-
-                    return StreamingResponse(
-                        stream_file_range_with_usage(str(fc_path), start, end, token),
-                        headers=headers,
-                        status_code=206 if range_header else 200,
-                        media_type=mime_type,
-                    )
-                elif start == 0:
-                    # Front-load the head in the background while the stream
-                    # starts from Telegram — nothing waits on the cache.
-                    first_cache_fill = True
-                    asyncio.create_task(
-                        _fill_first_cache_head(
-                            chat_id, msg_id, unique_id, int(fc_bytes), base_index,
-                            target_bytes=head_fill_bytes,
-                        )
-                    )
-    except Exception as e:
-        LOGGER.debug("First-cache lookup failed: %s", e)
 
     meta["first_cache"] = {
         "enabled": first_cache_enabled(),

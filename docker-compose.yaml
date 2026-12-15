@@ -23,13 +23,11 @@ services:
       - qbittorrent
     extra_hosts:
       - "host.docker.internal:host-gateway"
-    # Pin DNS for Atlas SRV lookups via a bind-mounted resolv.conf: Docker's
-    # `dns:` option is incompatible with network_mode: service:wgcf_kernel
-    # (set by docker-compose.wgkernel.yml), and without a pin the container
-    # inherits a resolver that 21s-timeouts or is unreachable (127.0.0.53 /
-    # 169.254.169.254) from the shared netns. 1.1.1.1 resolves instantly.
+    # Use Docker's embedded DNS (127.0.0.11) to resolve warp_proxy & qbittorrent
+    # while forwarding external/Atlas SRV queries to 1.1.1.1.
+    dns:
+      - "1.1.1.1"
     volumes:
-      - ./deploy/resolv.conf:/etc/resolv.conf:ro
       - ./config.env:/app/config.env
       - ./cache:/app/cache
       - /mnt/stremio-downloads/torrents/completed:/downloads/completed:ro

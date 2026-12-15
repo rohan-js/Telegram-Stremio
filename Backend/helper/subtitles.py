@@ -1,8 +1,13 @@
+import os
 import re
+import time
 from datetime import datetime
 from pathlib import Path
 
+import httpx
+
 from Backend import db
+from Backend.helper.bounded import BoundedDict
 from Backend.helper.encrypt import encode_string
 from Backend.helper.manual_add import parse_telegram_link
 from Backend.helper.metadata import extract_default_id, metadata
@@ -259,6 +264,101 @@ async def remove_subtitle(channel: int, msg_id: int) -> bool:
             {"chat_id": int(str(channel).replace("-100", "")), "msg_id": int(msg_id)}
         )
     return result.deleted_count > 0
+
+
+_EXTERNAL_SUB_TTL_SEC = 6 * 3600
+_EXTERNAL_SUB_CACHE: BoundedDict = BoundedDict(500)
+
+
+async def fetch_external_subtitles(
+    imdb_id: str,
+    media_type: str = "movie",
+    season: int | None = None,
+    episode: int | None = None,
+) -> list[dict]:
+    """Optional external subtitle fallback (OpenSubtitles / SubDL REST) with 6h BoundedDict cache."""
+    imdb_clean = str(imdb_id or "").strip()
+    if not imdb_clean:
+        return []
+
+    norm_type = "tv" if media_type in ("tv", "series") else "movie"
+    try:
+        s_num = int(season) if (norm_type == "tv" and season is not None) else None
+    except (TypeError, ValueError):
+        s_num = None
+    try:
+        e_num = int(episode) if (norm_type == "tv" and episode is not None) else None
+    except (TypeError, ValueError):
+        e_num = None
+
+    cache_key = (imdb_clean, norm_type, s_num, e_num)
+    cached = _EXTERNAL_SUB_CACHE.get(cache_key)
+    now = time.time()
+    if cached is not None:
+        ts, items = cached
+        if (now - ts) < _EXTERNAL_SUB_TTL_SEC:
+            return list(items)
+
+    os_key = (os.environ.get("OPENSUBTITLES_API_KEY") or "").strip()
+    subdl_key = (os.environ.get("SUBDL_API_KEY") or "").strip()
+    if not os_key and not subdl_key:
+        _EXTERNAL_SUB_CACHE[cache_key] = (now, [])
+        return []
+
+    results: list[dict] = []
+    try:
+        async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
+            if os_key:
+                params: dict = {"imdb_id": imdb_clean.lstrip("tt")}
+                if norm_type == "tv" and s_num is not None and e_num is not None:
+                    params["season_number"] = s_num
+                    params["episode_number"] = e_num
+                resp = await client.get(
+                    "https://api.opensubtitles.com/api/v1/subtitles",
+                    params=params,
+                    headers={"Api-Key": os_key, "User-Agent": "TelegramStremio v2.1.3"},
+                )
+                if resp.status_code == 200:
+                    payload = resp.json() or {}
+                    for idx, item in enumerate((payload.get("data") or [])[:15]):
+                        attrs = item.get("attributes") or {}
+                        files = attrs.get("files") or []
+                        url = attrs.get("url") or (files[0].get("file_name") if files else None)
+                        if not url:
+                            continue
+                        lang = str(attrs.get("language") or "und")
+                        results.append({
+                            "id": f"os-{item.get('id') or idx}",
+                            "url": str(url),
+                            "lang": lang,
+                            "source": "opensubtitles",
+                        })
+
+            if not results and subdl_key:
+                params = {"api_key": subdl_key, "imdb_id": imdb_clean}
+                if norm_type == "tv" and s_num is not None and e_num is not None:
+                    params["season_number"] = s_num
+                    params["episode_number"] = e_num
+                resp = await client.get("https://api.subdl.com/api/v1/subtitles", params=params)
+                if resp.status_code == 200:
+                    payload = resp.json() or {}
+                    for idx, item in enumerate((payload.get("subtitles") or [])[:15]):
+                        url = item.get("url")
+                        if not url:
+                            continue
+                        full_url = url if str(url).startswith("http") else f"https://dl.subdl.com{url}"
+                        results.append({
+                            "id": f"subdl-{idx}",
+                            "url": full_url,
+                            "lang": str(item.get("language") or item.get("lang") or "und"),
+                            "source": "subdl",
+                        })
+    except Exception as exc:
+        LOGGER.debug("[SUBTITLE] External subtitle fallback failed for %s: %s", imdb_clean, exc)
+        return []
+
+    _EXTERNAL_SUB_CACHE[cache_key] = (now, results)
+    return list(results)
 
 
 def stremio_subtitle_entries(subtitles: list[dict], token: str, base_url: str) -> list[dict]:

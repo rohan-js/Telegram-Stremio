@@ -18,6 +18,7 @@ Design constraints (E2.1.Micro: 1 OCPU, bounded disk):
 """
 
 import asyncio
+import json
 import os
 import time
 from pathlib import Path
@@ -26,9 +27,10 @@ from typing import Dict, List, Optional, Tuple
 from Backend.config import Telegram
 from Backend.logger import LOGGER
 from Backend import db
-from Backend.helper.disk_cache import _hash_key, cache_root_dir
+from Backend.helper.disk_cache import _hash_key, cache_root_dir, nginx_accel_location_prefix
 
 _RANGE_SUFFIX = ".ranges.bin"
+_EXTENTS_SUFFIX = ".extents.json"
 _WRITE_QUEUE_MAX = 64
 # Byte cap for the in-flight write queue. 64 x 1 MiB entries could pin 64 MiB
 # of RAM (~7% of the box) while NVMe writes stall behind kswapd/qBittorrent
@@ -85,6 +87,25 @@ def _range_relpath(chat_id: int, msg_id: int, unique_id: str) -> str:
 
 def _range_abspath(chat_id: int, msg_id: int, unique_id: str) -> Path:
     return cache_root_dir() / _range_relpath(chat_id, msg_id, unique_id)
+
+
+def _extents_sidecar_path(range_path: Path) -> Path:
+    name = range_path.name
+    if name.endswith(_RANGE_SUFFIX):
+        return range_path.with_name(name[: -len(_RANGE_SUFFIX)] + _EXTENTS_SUFFIX)
+    return range_path.with_suffix(range_path.suffix + _EXTENTS_SUFFIX)
+
+
+def range_redirect_uri(chat_id: int, msg_id: int, unique_id: str) -> str:
+    rel = _range_relpath(chat_id, msg_id, unique_id).replace("\\", "/")
+    return nginx_accel_location_prefix() + rel
+
+
+def _ensure_startup_loaded() -> None:
+    global _swept_at_startup
+    if not _swept_at_startup:
+        _swept_at_startup = True
+        _purge_all_range_files()
 
 
 async def get_spill_stats() -> dict:
@@ -162,12 +183,7 @@ def enqueue_spill(chat_id: int, msg_id: int, unique_id: str, offset: int, chunk:
             # Streaming always wins: drop the spill copy instead of pinning RAM.
             _dropped_chunks += 1
             return
-        if not _swept_at_startup:
-            # Stale range files from a previous process are unusable (extent
-            # map is gone) — sweep once on first use instead of at import so
-            # tests that never enable the spill don't pay for it.
-            _swept_at_startup = True
-            _purge_all_range_files()
+        _ensure_startup_loaded()
         q = _ensure_write_queue()
         _ensure_writer_task()
         _queued_bytes += len(chunk)
@@ -233,6 +249,17 @@ async def _handle_write(item) -> None:
     entry["last_touch"] = time.time()
     async with _extents_lock:
         _extents[key] = entry
+        ranges_snapshot = list(entry["ranges"])
+        last_touch = float(entry["last_touch"])
+    await asyncio.to_thread(
+        _save_extents_sync,
+        entry["path"],
+        int(chat_id),
+        int(msg_id),
+        str(unique_id),
+        ranges_snapshot,
+        last_touch,
+    )
     if grew:
         await _maybe_evict()
 
@@ -266,6 +293,31 @@ def _insert_merged_range(ranges: List[Tuple[int, int]], start: int, end: int) ->
     return total_after > total_before
 
 
+def _save_extents_sync(
+    range_path: Path,
+    chat_id: int,
+    msg_id: int,
+    unique_id: str,
+    ranges: List[Tuple[int, int]],
+    last_touch: float,
+) -> None:
+    try:
+        sidecar = _extents_sidecar_path(range_path)
+        sidecar.parent.mkdir(parents=True, exist_ok=True)
+        tmp = sidecar.with_name(sidecar.name + ".tmp")
+        payload = {
+            "chat_id": int(chat_id),
+            "msg_id": int(msg_id),
+            "unique_id": str(unique_id),
+            "ranges": [[int(s), int(e)] for s, e in ranges],
+            "last_touch": float(last_touch),
+        }
+        tmp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+        os.replace(tmp, sidecar)
+    except Exception as exc:
+        LOGGER.debug("spill sidecar save failed: %s", exc)
+
+
 def _pwrite_sync(path: Path, offset: int, chunk: bytes) -> int:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -293,6 +345,7 @@ async def read_spilled(chat_id: int, msg_id: int, unique_id: str, start: int, le
     global _spill_hits, _spill_misses
     if not spill_enabled() or length <= 0:
         return None
+    _ensure_startup_loaded()
     key = (int(chat_id), int(msg_id), unique_id)
     async with _extents_lock:
         entry = _extents.get(key)
@@ -335,8 +388,22 @@ def _pread_sync(path: Path, start: int, length: int) -> Optional[bytes]:
         return None
 
 
+async def is_range_covered(chat_id: int, msg_id: int, unique_id: str, start: int, end: int) -> bool:
+    """Return True if half-open [start, end) is fully covered on disk."""
+    if not spill_enabled() or not unique_id or end <= start:
+        return False
+    _ensure_startup_loaded()
+    key = (int(chat_id), int(msg_id), unique_id)
+    async with _extents_lock:
+        entry = _extents.get(key)
+        if entry is None:
+            return False
+        return _range_covered(entry["ranges"], int(start), int(end))
+
+
 async def has_spilled_range(chat_id: int, msg_id: int, unique_id: str, start: int, length: int) -> bool:
     """Cheap coverage check without reading (used by skip pre-warm dedup)."""
+    _ensure_startup_loaded()
     key = (int(chat_id), int(msg_id), unique_id)
     async with _extents_lock:
         entry = _extents.get(key)
@@ -378,6 +445,10 @@ async def _maybe_evict() -> None:
 def _unlink_safe(path: Path) -> None:
     try:
         path.unlink(missing_ok=True)
+    except Exception:
+        pass
+    try:
+        _extents_sidecar_path(path).unlink(missing_ok=True)
     except Exception:
         pass
 
@@ -483,21 +554,72 @@ async def evict_spill_file(chat_id: int, msg_id: int) -> dict:
 
 
 def _purge_all_range_files() -> None:
-    """Delete every ``*.ranges.bin`` under the cache root (stale after restart)."""
+    """Restore range files with valid ``.extents.json`` sidecars; delete orphaned/corrupt ones."""
     try:
         root = cache_root_dir()
         if not root.exists():
             return
-        count = 0
+        restored = 0
+        removed = 0
         for dirpath, _dirnames, filenames in os.walk(root):
+            dp = Path(dirpath)
             for fn in filenames:
-                if fn.endswith(_RANGE_SUFFIX):
+                if fn.endswith(_EXTENTS_SUFFIX + ".tmp"):
                     try:
-                        os.unlink(os.path.join(dirpath, fn))
-                        count += 1
+                        (dp / fn).unlink(missing_ok=True)
                     except Exception:
                         pass
-        if count:
-            LOGGER.info("Spill cache: swept %d stale range files at startup", count)
+                    continue
+                if fn.endswith(_EXTENTS_SUFFIX):
+                    expected_bin = dp / (fn[: -len(_EXTENTS_SUFFIX)] + _RANGE_SUFFIX)
+                    if not expected_bin.exists():
+                        try:
+                            (dp / fn).unlink(missing_ok=True)
+                            removed += 1
+                        except Exception:
+                            pass
+                    continue
+                if not fn.endswith(_RANGE_SUFFIX):
+                    continue
+                range_path = dp / fn
+                sidecar = _extents_sidecar_path(range_path)
+                loaded = False
+                if sidecar.exists():
+                    try:
+                        data = json.loads(sidecar.read_text(encoding="utf-8"))
+                        chat_id = int(data["chat_id"])
+                        msg_id = int(data["msg_id"])
+                        unique_id = str(data["unique_id"])
+                        raw_ranges = data.get("ranges") or []
+                        parsed_ranges: List[Tuple[int, int]] = []
+                        for item in raw_ranges:
+                            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                                raise ValueError("invalid range tuple")
+                            s, e = int(item[0]), int(item[1])
+                            if s < 0 or e <= s:
+                                raise ValueError("invalid range bounds")
+                            parsed_ranges.append((s, e))
+                        if unique_id and parsed_ranges and range_path.stat().st_size > 0:
+                            parsed_ranges.sort()
+                            merged: List[Tuple[int, int]] = []
+                            for s, e in parsed_ranges:
+                                _insert_merged_range(merged, s, e)
+                            total_bytes = sum(e - s for s, e in merged)
+                            last_touch = float(data.get("last_touch") or range_path.stat().st_mtime)
+                            _extents[(chat_id, msg_id, unique_id)] = {
+                                "path": range_path,
+                                "ranges": merged,
+                                "bytes": total_bytes,
+                                "last_touch": last_touch,
+                            }
+                            loaded = True
+                            restored += 1
+                    except Exception:
+                        loaded = False
+                if not loaded:
+                    _unlink_safe(range_path)
+                    removed += 1
+        if restored or removed:
+            LOGGER.info("Spill cache startup: restored=%d removed=%d", restored, removed)
     except Exception as exc:
         LOGGER.debug("Spill cache startup sweep failed: %s", exc)

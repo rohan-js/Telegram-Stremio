@@ -9,6 +9,7 @@ try:
 except Exception:  # pragma: no cover - used only in lightweight local environments
     fuzz = None
 
+from Backend.helper.episode_maps import resolve_absolute_episode
 from Backend.logger import LOGGER
 
 ANILIST_URL = "https://graphql.anilist.co"
@@ -164,7 +165,9 @@ def _common_payload(media: dict, doc: dict, fallback_title: str) -> dict:
     }
 
 
-async def fetch_anime_metadata(title, season, episode, encoded_string, year=None, quality=None) -> Optional[dict]:
+async def fetch_anime_metadata(
+    title, season, episode, encoded_string, year=None, quality=None, absolute: bool = False
+) -> Optional[dict]:
     media = await _search(title, season, movie=False)
     if not media:
         return None
@@ -172,13 +175,40 @@ async def fetch_anime_metadata(title, season, episode, encoded_string, year=None
     payload = _common_payload(media, doc, title)
     if not payload.get("imdb_id") and not payload.get("tmdb_id"):
         return None
-    ep = (doc.get("episodes") or {}).get(str(episode)) or {}
+
+    resolved_season = season
+    resolved_episode = episode
+    mappings = doc.get("mappings") or {}
+    if (absolute or resolved_season is None) and episode is not None:
+        def _opt_int(val):
+            try:
+                return int(val) if val is not None else None
+            except (TypeError, ValueError):
+                return None
+
+        ep_map = await resolve_absolute_episode(
+            int(episode),
+            anidb_id=_opt_int(mappings.get("anidb_id")),
+            anilist_id=_opt_int(mappings.get("anilist_id") or media.get("id")),
+            mal_id=_opt_int(mappings.get("mal_id")),
+        )
+        if ep_map and ep_map.get("season_number") is not None and ep_map.get("episode_number") is not None:
+            resolved_season = int(ep_map["season_number"])
+            resolved_episode = int(ep_map["episode_number"])
+        else:
+            if resolved_season is None:
+                resolved_season = 1
+            resolved_episode = int(episode)
+    elif resolved_season is None:
+        resolved_season = 1
+
+    ep = (doc.get("episodes") or {}).get(str(episode)) or (doc.get("episodes") or {}).get(str(resolved_episode)) or {}
     ep_title = (ep.get("title") or {}).get("en") if isinstance(ep.get("title"), dict) else None
     payload.update({
         "media_type": "tv",
-        "season_number": season,
-        "episode_number": episode,
-        "episode_title": ep_title or f"S{season:02d}E{episode:02d}",
+        "season_number": int(resolved_season),
+        "episode_number": int(resolved_episode),
+        "episode_title": ep_title or f"S{int(resolved_season):02d}E{int(resolved_episode):02d}",
         "episode_backdrop": ep.get("image", "") or "",
         "episode_overview": ep.get("overview") or ep.get("summary") or "",
         "episode_released": ep.get("airDate") or ep.get("airdate") or "",

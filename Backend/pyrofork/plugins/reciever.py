@@ -1,5 +1,6 @@
 from asyncio import Queue, Lock, create_task, sleep as asleep
 from html import escape
+import struct
 from time import monotonic
 
 import Backend
@@ -49,6 +50,384 @@ from Backend.helper.subtitles import ingest_subtitle, is_subtitle_file, remove_s
 from Backend.helper.metadata import analyze_metadata_failure
 from Backend.helper.manual_add import stamp_caption_by_ref
 from Backend.helper.skip_channel import is_skip_channel, route_to_skip_channel
+
+
+def _extract_file_attrs(file) -> dict:
+    dc_id = None
+    raw_file_id = getattr(file, "file_id", None)
+    if raw_file_id:
+        try:
+            from pyrogram.file_id import FileId
+            decoded = FileId.decode(raw_file_id)
+            raw_dc = getattr(decoded, "dc_id", None)
+            if raw_dc is not None:
+                dc_id = int(raw_dc)
+        except Exception:
+            dc_id = None
+    raw_size = getattr(file, "file_size", None)
+    file_size = int(raw_size) if raw_size else None
+    mime_type = getattr(file, "mime_type", None) or None
+    return {
+        "dc_id": dc_id,
+        "file_size": file_size,
+        "mime_type": mime_type,
+    }
+
+
+_EBML_CODEC_MAP = {
+    "V_MPEG4/ISO/AVC": "h264",
+    "V_MPEGH/ISO/HEVC": "hevc",
+    "V_AV1": "av1",
+    "V_VP9": "vp9",
+    "V_VP8": "vp8",
+    "V_MPEG2": "mpeg2",
+    "A_AAC": "aac",
+    "A_AC3": "ac3",
+    "A_EAC3": "eac3",
+    "A_DTS": "dts",
+    "A_TRUEHD": "truehd",
+    "A_OPUS": "opus",
+    "A_FLAC": "flac",
+    "A_MPEG/L3": "mp3",
+    "A_VORBIS": "vorbis",
+}
+
+_MP4_VIDEO_CODEC_MAP = {
+    b"avc1": "h264",
+    b"avc3": "h264",
+    b"hvc1": "hevc",
+    b"hev1": "hevc",
+    b"av01": "av1",
+    b"vp09": "vp9",
+    b"mp4v": "mpeg4",
+}
+
+_MP4_AUDIO_CODEC_MAP = {
+    b"mp4a": "aac",
+    b"ac-3": "ac3",
+    b"ec-3": "eac3",
+    b"Opus": "opus",
+    b"fLaC": "flac",
+    b"dtsc": "dts",
+    b"dtsh": "dts",
+    b"dtsl": "dts",
+    b"mlpa": "truehd",
+}
+
+
+def _read_ebml_id(buf: bytes, pos: int) -> tuple[int | None, int]:
+    if pos >= len(buf):
+        return None, pos
+    first = buf[pos]
+    if first == 0:
+        return None, pos + 1
+    length = 1
+    mask = 0x80
+    while length <= 4 and not (first & mask):
+        mask >>= 1
+        length += 1
+    if length > 4 or pos + length > len(buf):
+        return None, len(buf)
+    val = int.from_bytes(buf[pos:pos + length], "big")
+    return val, pos + length
+
+
+def _read_ebml_size(buf: bytes, pos: int) -> tuple[int | None, int]:
+    if pos >= len(buf):
+        return None, pos
+    first = buf[pos]
+    if first == 0:
+        return None, pos + 1
+    length = 1
+    mask = 0x80
+    while length <= 8 and not (first & mask):
+        mask >>= 1
+        length += 1
+    if length > 8 or pos + length > len(buf):
+        return None, len(buf)
+    val = int.from_bytes(buf[pos:pos + length], "big")
+    data_mask = (1 << (7 * length)) - 1
+    size = val & data_mask
+    if size == data_mask:
+        size = len(buf) - (pos + length)
+    return size, pos + length
+
+
+def _parse_ebml_media_info(buf: bytes) -> dict | None:
+    if len(buf) < 4 or buf[:4] != b"\x1a\x45\xdf\xa3":
+        return None
+
+    info: dict = {
+        "width": None,
+        "height": None,
+        "video_codec": None,
+        "hdr": False,
+        "audio_codec": None,
+        "audio_channels": None,
+        "languages": [],
+        "duration_sec": None,
+    }
+    timecode_scale = 1_000_000
+    raw_duration = None
+    _CONTAINERS = {0x18538067, 0x1549A966, 0x1654AE6B, 0xAE, 0xE0, 0xE1, 0x55B0}
+
+    def _walk(start: int, end: int, track_ctx: dict) -> None:
+        nonlocal timecode_scale, raw_duration
+        pos = start
+        while pos < end:
+            eid, npos = _read_ebml_id(buf, pos)
+            if eid is None:
+                break
+            esize, dstart = _read_ebml_size(buf, npos)
+            if esize is None:
+                break
+            dend = min(end, dstart + esize)
+            if eid == 0xAE:
+                tctx = {"type": None, "codec": None, "lang": None, "width": None, "height": None, "channels": None}
+                _walk(dstart, dend, tctx)
+                ttype = tctx["type"]
+                if ttype == 1:
+                    if info["width"] is None and tctx["width"]:
+                        info["width"] = tctx["width"]
+                    if info["height"] is None and tctx["height"]:
+                        info["height"] = tctx["height"]
+                    if info["video_codec"] is None and tctx["codec"]:
+                        info["video_codec"] = tctx["codec"]
+                elif ttype == 2:
+                    if info["audio_codec"] is None and tctx["codec"]:
+                        info["audio_codec"] = tctx["codec"]
+                    if info["audio_channels"] is None and tctx["channels"]:
+                        info["audio_channels"] = tctx["channels"]
+                if tctx["lang"] and tctx["lang"] not in info["languages"] and tctx["lang"] != "und":
+                    info["languages"].append(tctx["lang"])
+            elif eid in _CONTAINERS:
+                _walk(dstart, dend, track_ctx)
+            else:
+                payload = buf[dstart:dend]
+                if eid == 0x2AD7B1 and payload:
+                    timecode_scale = int.from_bytes(payload, "big") or 1_000_000
+                elif eid == 0x4489:
+                    if len(payload) == 4:
+                        raw_duration = struct.unpack(">f", payload)[0]
+                    elif len(payload) == 8:
+                        raw_duration = struct.unpack(">d", payload)[0]
+                elif eid == 0x83 and payload:
+                    track_ctx["type"] = int.from_bytes(payload, "big")
+                elif eid == 0x86 and payload:
+                    cid = payload.split(b"\x00", 1)[0].decode("ascii", "ignore").strip()
+                    mapped = _EBML_CODEC_MAP.get(cid)
+                    if not mapped:
+                        for prefix, norm in _EBML_CODEC_MAP.items():
+                            if cid.startswith(prefix):
+                                mapped = norm
+                                break
+                    track_ctx["codec"] = mapped or cid.lower() or None
+                elif eid in (0x22B59C, 0x22B59D) and payload:
+                    lang = payload.split(b"\x00", 1)[0].decode("ascii", "ignore").strip().lower()
+                    if lang:
+                        track_ctx["lang"] = lang
+                elif eid == 0xB0 and payload:
+                    track_ctx["width"] = int.from_bytes(payload, "big")
+                elif eid == 0xBA and payload:
+                    track_ctx["height"] = int.from_bytes(payload, "big")
+                elif eid == 0x9F and payload:
+                    track_ctx["channels"] = int.from_bytes(payload, "big")
+                elif eid == 0x55BB and payload:
+                    tc = int.from_bytes(payload, "big")
+                    if tc in (16, 18):
+                        info["hdr"] = True
+            if dend <= pos:
+                break
+            pos = dend
+
+    _walk(0, len(buf), {})
+    if raw_duration is not None and raw_duration > 0:
+        info["duration_sec"] = round((raw_duration * timecode_scale) / 1_000_000_000.0, 2)
+    return info
+
+
+def _decode_mp4_lang(code: int) -> str | None:
+    if not code:
+        return None
+    chars = [
+        chr(((code >> 10) & 0x1F) + 0x60),
+        chr(((code >> 5) & 0x1F) + 0x60),
+        chr((code & 0x1F) + 0x60),
+    ]
+    lang = "".join(chars)
+    if not lang.isalpha() or lang == "und":
+        return None
+    return lang
+
+
+def _iter_isobmff_boxes(buf: bytes, start: int, end: int):
+    pos = start
+    while pos + 8 <= end:
+        size = struct.unpack(">I", buf[pos:pos + 4])[0]
+        btype = buf[pos + 4:pos + 8]
+        hdr_len = 8
+        if size == 1:
+            if pos + 16 > end:
+                break
+            size = struct.unpack(">Q", buf[pos + 8:pos + 16])[0]
+            hdr_len = 16
+        elif size == 0:
+            size = end - pos
+        if size < hdr_len:
+            break
+        box_end = min(end, pos + size)
+        yield btype, pos + hdr_len, box_end
+        if box_end <= pos:
+            break
+        pos = box_end
+
+
+def _parse_isobmff_media_info(buf: bytes) -> dict | None:
+    is_iso = len(buf) >= 12 and (buf[4:8] in (b"ftyp", b"moov", b"mdat", b"free", b"skip"))
+    if not is_iso and b"moov" not in buf:
+        return None
+
+    info: dict = {
+        "width": None,
+        "height": None,
+        "video_codec": None,
+        "hdr": False,
+        "audio_codec": None,
+        "audio_channels": None,
+        "languages": [],
+        "duration_sec": None,
+    }
+    _CONTAINERS = {b"moov", b"trak", b"mdia", b"minf", b"stbl"}
+
+    def _walk_stsd(dstart: int, dend: int, handler: str | None) -> None:
+        if dstart + 8 > dend:
+            return
+        for codec_tag, cs, ce in _iter_isobmff_boxes(buf, dstart + 8, dend):
+            if codec_tag in _MP4_VIDEO_CODEC_MAP or handler == "vide":
+                if info["video_codec"] is None:
+                    info["video_codec"] = _MP4_VIDEO_CODEC_MAP.get(
+                        codec_tag, codec_tag.decode("ascii", "ignore").strip().lower() or None
+                    )
+                if cs + 28 <= ce:
+                    w = struct.unpack(">H", buf[cs + 24:cs + 26])[0]
+                    h = struct.unpack(">H", buf[cs + 26:cs + 28])[0]
+                    if w and h and info["width"] is None:
+                        info["width"] = w
+                        info["height"] = h
+                if cs + 78 <= ce:
+                    for sub_tag, ss, se in _iter_isobmff_boxes(buf, cs + 78, ce):
+                        if sub_tag in (b"dvcC", b"dvvC"):
+                            info["hdr"] = True
+                        elif sub_tag == b"colr" and ss + 10 <= se and buf[ss:ss + 4] == b"nclx":
+                            transfer = struct.unpack(">H", buf[ss + 6:ss + 8])[0]
+                            if transfer in (16, 18):
+                                info["hdr"] = True
+            elif codec_tag in _MP4_AUDIO_CODEC_MAP or handler == "soun":
+                if info["audio_codec"] is None:
+                    info["audio_codec"] = _MP4_AUDIO_CODEC_MAP.get(
+                        codec_tag, codec_tag.decode("ascii", "ignore").strip().lower() or None
+                    )
+                if cs + 18 <= ce and info["audio_channels"] is None:
+                    ch = struct.unpack(">H", buf[cs + 16:cs + 18])[0]
+                    if ch:
+                        info["audio_channels"] = ch
+
+    def _walk(start: int, end: int, trak_ctx: dict) -> None:
+        for btype, ds, de in _iter_isobmff_boxes(buf, start, end):
+            if btype == b"trak":
+                _walk(ds, de, {"handler": None})
+            elif btype in _CONTAINERS:
+                _walk(ds, de, trak_ctx)
+            elif btype == b"mvhd" and ds + 20 <= de:
+                ver = buf[ds]
+                if ver == 0 and ds + 20 <= de:
+                    ts, dur = struct.unpack(">II", buf[ds + 12:ds + 20])
+                    if ts > 0 and dur > 0:
+                        info["duration_sec"] = round(dur / ts, 2)
+                elif ver == 1 and ds + 32 <= de:
+                    ts = struct.unpack(">I", buf[ds + 20:ds + 24])[0]
+                    dur = struct.unpack(">Q", buf[ds + 24:ds + 32])[0]
+                    if ts > 0 and dur > 0:
+                        info["duration_sec"] = round(dur / ts, 2)
+            elif btype == b"mdhd" and ds + 22 <= de:
+                ver = buf[ds]
+                lang_off = ds + (32 if ver == 1 else 20)
+                if lang_off + 2 <= de:
+                    lang_code = struct.unpack(">H", buf[lang_off:lang_off + 2])[0]
+                    lang = _decode_mp4_lang(lang_code)
+                    if lang and lang not in info["languages"]:
+                        info["languages"].append(lang)
+            elif btype == b"hdlr" and ds + 12 <= de:
+                trak_ctx["handler"] = buf[ds + 8:ds + 12].decode("ascii", "ignore")
+            elif btype == b"stsd":
+                _walk_stsd(ds, de, trak_ctx.get("handler"))
+
+    _walk(0, len(buf), {})
+    if not any([info["width"], info["video_codec"], info["audio_codec"], info["duration_sec"]]):
+        return None
+    return info
+
+
+def parse_container_media_info(head_bytes: bytes | None, tail_bytes: bytes | None = None) -> dict | None:
+    """Lightweight pure-Python EBML (MKV/WebM) and ISOBMFF (MP4/MOV) header parser."""
+    head = bytes(head_bytes or b"")
+    tail = bytes(tail_bytes or b"")
+    if head.startswith(b"\x1a\x45\xdf\xa3"):
+        return _parse_ebml_media_info(head)
+    if head:
+        parsed = _parse_isobmff_media_info(head)
+        if parsed and (parsed.get("video_codec") or parsed.get("duration_sec")):
+            return parsed
+    if tail:
+        # Tail may contain the moov box directly or at an offset within tail_bytes
+        idx = tail.find(b"moov")
+        if idx >= 4:
+            parsed = _parse_isobmff_media_info(tail[idx - 4:])
+            if parsed:
+                return parsed
+    return None
+
+
+async def _persist_media_info(chat_id: int, msg_id: int, media_info: dict, encoded_id: str | None = None) -> bool:
+    if not media_info:
+        return False
+    channel = int(str(chat_id).replace("-100", ""))
+    origin_chat = int(f"-100{channel}")
+    msg_id_int = int(msg_id)
+    if not encoded_id:
+        encoded_id = await encode_string({"chat_id": channel, "msg_id": msg_id_int})
+
+    for db_idx in range(1, db.current_db_index + 1):
+        storage = db.dbs.get(f"storage_{db_idx}")
+        if storage is None:
+            continue
+        res = await storage["movie"].update_one(
+            {"telegram.id": encoded_id},
+            {"$set": {"telegram.$.media_info": media_info}},
+        )
+        if getattr(res, "modified_count", 0):
+            return True
+        res = await storage["movie"].update_one(
+            {"telegram.origin_chat_id": origin_chat, "telegram.origin_msg_id": msg_id_int},
+            {"$set": {"telegram.$.media_info": media_info}},
+        )
+        if getattr(res, "modified_count", 0):
+            return True
+        res = await storage["tv"].update_one(
+            {"seasons.episodes.telegram.id": encoded_id},
+            {"$set": {"seasons.$[].episodes.$[].telegram.$[q].media_info": media_info}},
+            array_filters=[{"q.id": encoded_id}],
+        )
+        if getattr(res, "modified_count", 0):
+            return True
+        res = await storage["tv"].update_one(
+            {"seasons.episodes.telegram": {"$elemMatch": {"origin_chat_id": origin_chat, "origin_msg_id": msg_id_int}}},
+            {"$set": {"seasons.$[].episodes.$[].telegram.$[q].media_info": media_info}},
+            array_filters=[{"q.origin_chat_id": origin_chat, "q.origin_msg_id": msg_id_int}],
+        )
+        if getattr(res, "modified_count", 0):
+            return True
+    return False
 
 
 file_queue = Queue()
@@ -326,6 +705,9 @@ async def _process_ingest_job(job: dict) -> None:
     uploader = job.get("uploader")
     if uploader:
         metadata_info["uploader"] = uploader
+    for attr in ("dc_id", "file_size", "mime_type"):
+        if job.get(attr) is not None and metadata_info.get(attr) is None:
+            metadata_info[attr] = job[attr]
 
     await _set_status(job, "indexing stream")
     insert_status: dict = {}
@@ -397,7 +779,7 @@ async def _prepare_new_media(job: dict) -> None:
             return
 
         from Backend.fastapi.routes.stream_routes import get_streamer
-        from Backend.helper.custom_dl import prefetch_stream_head, prefetch_file_tail
+        from Backend.helper.custom_dl import HEAD_CACHE, TAIL_CACHE, prefetch_stream_head, prefetch_file_tail
         from Backend.helper import media_index
 
         streamer = get_streamer(0)
@@ -410,6 +792,19 @@ async def _prepare_new_media(job: dict) -> None:
             await prefetch_file_tail(file_id, streamer, chat_id=int(chat_id), message_id=int(msg_id))
         except Exception as e:
             LOGGER.debug("Ingest prewarm tail skipped for (%s, %s): %s", chat_id, msg_id, e)
+        try:
+            head_bytes = await HEAD_CACHE.get_head(int(chat_id), int(msg_id), 0, 1024 * 1024)
+            tail_bytes = None
+            async with TAIL_CACHE._lock:
+                tail_entry = TAIL_CACHE._cache.get((int(chat_id), int(msg_id)))
+                if tail_entry:
+                    tail_bytes = tail_entry[1]
+            parsed_media_info = parse_container_media_info(head_bytes, tail_bytes)
+            if parsed_media_info:
+                encoded_id = (job.get("metadata_info") or {}).get("encoded_string")
+                await _persist_media_info(int(chat_id), int(msg_id), parsed_media_info, encoded_id=encoded_id)
+        except Exception as e:
+            LOGGER.debug("Ingest media_info parse skipped for (%s, %s): %s", chat_id, msg_id, e)
         try:
             _idx_sess = await streamer._get_media_session(file_id)
             _idx_loc = await streamer._get_location(file_id)
@@ -648,8 +1043,13 @@ async def send_reply_messages():
         reply_queue.task_done()
 
 
-create_task(process_file())
-create_task(send_reply_messages())
+try:
+    from asyncio import get_running_loop
+    get_running_loop()
+    create_task(process_file())
+    create_task(send_reply_messages())
+except RuntimeError:
+    pass
 
 
 def _is_video_document(message: Message) -> bool:
@@ -1125,6 +1525,7 @@ async def file_receive_handler(client: Client, message: Message):
                     "file_name": file_name or title,
                     "display_name": title,
                     "size": size,
+                    **_extract_file_attrs(file),
                     "file_size": int(getattr(file, "file_size", 0) or 0),
                     "override_id": (
                         manual_session.get("default_id")
@@ -1209,6 +1610,7 @@ async def file_edited_handler(client: Client, message: Message):
                         "file_name": getattr(file, "file_name", None) or title,
                         "display_name": title,
                         "size": size,
+                        **_extract_file_attrs(file),
                         "file_size": int(getattr(file, "file_size", 0) or 0),
                         "override_id": override_id,
                         "message": message,

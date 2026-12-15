@@ -25,14 +25,26 @@ TS="$(date +%Y%m%d-%H%M%S)"
 mkdir -p backups/warp-toggle
 cp -a "$CONFIG_FILE" "backups/warp-toggle/config.env.$TS"
 
+wgcf_active=false
+if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'wgcf_kernel'; then
+  wgcf_active=true
+fi
+
 compose_cmd=(docker compose)
 if [[ -n "${COMPOSE_FILES:-}" ]]; then
   # Space-separated list, for example:
   # COMPOSE_FILES="docker-compose.yaml docker-compose.wgkernel.yml"
-  compose_cmd=(docker compose)
   for file in $COMPOSE_FILES; do
+    if [[ "$file" == *"wgkernel"* ]] && { [[ "$wgcf_active" != "true" ]] || [[ ! -f "$file" ]]; }; then
+      continue
+    fi
     compose_cmd+=(-f "$file")
   done
+else
+  compose_cmd+=(-f "docker-compose.yaml")
+  if [[ "$wgcf_active" == "true" && -f "docker-compose.wgkernel.yml" ]]; then
+    compose_cmd+=(-f "docker-compose.wgkernel.yml")
+  fi
 fi
 
 set_env() {

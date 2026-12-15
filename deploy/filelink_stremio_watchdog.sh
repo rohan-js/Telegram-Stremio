@@ -258,11 +258,49 @@ probe_cycle() {
 }
 
 # ---------------------------------------------------------------------------
+# Local /proc/meminfo memory & swap pressure check (1800s cooldown)
+# ---------------------------------------------------------------------------
+MEM_ALERT_COOLDOWN_SEC="${MEM_ALERT_COOLDOWN_SEC:-1800}"
+MEM_ALERT_FILE="${STATE_DIR}/last_mem_alert"
+
+check_local_meminfo() {
+  [ -r /proc/meminfo ] || return 0
+  local mem_avail_mb swap_total_mb swap_free_mb
+  mem_avail_mb=$(awk '/MemAvailable:/ { print int($2 / 1024) }' /proc/meminfo 2>/dev/null || echo "")
+  swap_total_mb=$(awk '/SwapTotal:/ { print int($2 / 1024) }' /proc/meminfo 2>/dev/null || echo "")
+  swap_free_mb=$(awk '/SwapFree:/ { print int($2 / 1024) }' /proc/meminfo 2>/dev/null || echo "")
+  [ -n "${mem_avail_mb}" ] && [ -n "${swap_total_mb}" ] && [ -n "${swap_free_mb}" ] || return 0
+
+  if [ "${mem_avail_mb}" -lt 100 ] || { [ "${swap_total_mb}" -gt 0 ] && [ "${swap_free_mb}" -lt 128 ]; }; then
+    local now last_alert=0
+    now=$(now_epoch)
+    if [ -f "${MEM_ALERT_FILE}" ]; then
+      last_alert=$(cat "${MEM_ALERT_FILE}" 2>/dev/null || echo 0)
+    fi
+    if [ $((now - last_alert)) -ge "${MEM_ALERT_COOLDOWN_SEC}" ]; then
+      local sar_note=""
+      if command -v sar >/dev/null 2>&1; then
+        sar_note=$(sar -r 1 1 2>/dev/null | tail -n 2 | tr '\n' ' ' | sed 's/  */ /g' || true)
+      elif command -v sadf >/dev/null 2>&1; then
+        sar_note=$(sadf -d -- -r 2>/dev/null | tail -n 2 | tr '\n' ' ' | sed 's/  */ /g' || true)
+      fi
+      local msg="⚠️ filelink-host memory pressure: MemAvailable=${mem_avail_mb}MB SwapFree=${swap_free_mb}/${swap_total_mb}MB at ${STAMP}"
+      [ -n "${sar_note}" ] && msg="${msg} (${sar_note})"
+      tg_send "${msg}"
+      if [ "${MODE}" != "dry-run" ]; then
+        printf '%s\n' "${now}" > "${MEM_ALERT_FILE}" 2>/dev/null || true
+      fi
+    fi
+  fi
+}
+
+# ---------------------------------------------------------------------------
 # One watchdog cycle
 # ---------------------------------------------------------------------------
 mkdir -p "${STATE_DIR}" 2>/dev/null || true
 
 STAMP=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+check_local_meminfo
 
 if probe_cycle; then
   CYCLE_OK=1

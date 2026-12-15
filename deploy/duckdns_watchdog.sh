@@ -219,6 +219,13 @@ if [ "${CERT_CRITICAL}" -eq 1 ]; then
   tg_alert "cert_critical" "🔴 tg-stremio watchdog: TLS cert expires in ${CERT_DAYS_LEFT}d (${STAMP}) — run certbot renew"
 fi
 
+RELAY_SOCKS_PROXY="${RELAY_SOCKS_PROXY:-172.18.0.1:1080}"
+if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet filelink-relay.service 2>/dev/null; then
+  if ! curl --socks5-hostname "${RELAY_SOCKS_PROXY}" --max-time 8 -fsS -o /dev/null https://api.telegram.org 2>/dev/null; then
+    tg_alert "relay_down" "⚠️ tg-stremio watchdog: filelink-relay SOCKS5 probe (${RELAY_SOCKS_PROXY} -> api.telegram.org) FAILED at ${STAMP}"
+  fi
+fi
+
 if [ "${DNS_OK}" -eq 1 ] && [ "${PUBLIC_OK}" -eq 1 ] && [ "${LOCAL_OK}" -eq 1 ] && [ "${CONTAINER_OK}" -eq 1 ] && [ "${MEM_CRITICAL}" -eq 0 ] && [ "${DISK_CRITICAL}" -eq 0 ]; then
   log_line "ok"
   exit 0
@@ -256,10 +263,16 @@ if [ -n "${RESTART_REASON}" ]; then
     if COMPOSE_CMD=$(compose_cmd); then
       log_line "recreating" "reason=${RESTART_REASON} compose=${COMPOSE_CMD// /_}"
       tg_alert "restarting" "🔁 tg-stremio watchdog: recreating ${CONTAINER} (${RESTART_REASON}) at ${STAMP}"
-      # Golden Rule #3: ALWAYS the wgkernel override pair, ONLY the
-      # telegram-stremio service — plain `up --remove-orphans` once deleted
-      # wgcf_kernel and killed the WARP tunnel (2026-08-09 incident).
-      (cd "${APP_DIR}" && ${COMPOSE_CMD} -f docker-compose.yaml -f docker-compose.wgkernel.yml up -d --no-deps --no-build telegram-stremio) || true
+      # Golden Rule #3: use the wgkernel override pair whenever wgcf_kernel is
+      # running (and USE_COMPOSE_OVERRIDE != false), and ONLY recreate the
+      # telegram-stremio service.
+      COMPOSE_FILES=(-f docker-compose.yaml)
+      if [ "${USE_COMPOSE_OVERRIDE:-auto}" != "false" ] && [ -f "${APP_DIR}/docker-compose.wgkernel.yml" ]; then
+        if [ "${USE_COMPOSE_OVERRIDE:-auto}" = "true" ] || [ "$(docker inspect -f '{{.State.Running}}' wgcf_kernel 2>/dev/null || echo false)" = "true" ]; then
+          COMPOSE_FILES+=(-f docker-compose.wgkernel.yml)
+        fi
+      fi
+      (cd "${APP_DIR}" && ${COMPOSE_CMD} "${COMPOSE_FILES[@]}" up -d --no-deps --no-build telegram-stremio) || true
     else
       log_line "recreate_failed" "reason=${RESTART_REASON} docker_compose_v2=missing"
       tg_alert "recreate_failed" "🔴 tg-stremio watchdog: RECREATE FAILED (${RESTART_REASON}, docker compose v2 missing) at ${STAMP} — manual intervention needed"

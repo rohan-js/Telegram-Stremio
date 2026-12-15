@@ -99,6 +99,115 @@ def _first(value):
     return value[0] if isinstance(value, list) else value
 
 
+_EXPLICIT_SXXEXX_RE = re.compile(r"(?i)\bs\d{1,2}[._\s-]*e\d{1,3}\b")
+_EXPLICIT_NXNN_RE = re.compile(r"(?i)\b\d{1,2}x\d{2,3}\b")
+_EXPLICIT_SEASON_WORD_RE = re.compile(r"(?i)\b(?:season|series)\s*0*\d{1,2}\b")
+_SEASON_EP_RE = _EXPLICIT_SXXEXX_RE
+_RES_WITH_P_RE = re.compile(r"(?i)(?<![\w])(?:240|360|480|576|720|1080|1440|2160|4320)p(?![\w])")
+_RES_BARE_TRAILING_RE = re.compile(
+    r"(?i)(?<![\w])(?:240|360|480|576|720|1080|1440|2160|4320)(?![\w])"
+    r"(?=(?:[\s._-]*(?:\.[a-z0-9]{2,4})?)$)"
+)
+_QUALITY_TOKEN_RE = re.compile(
+    r"(?i)(?:\d{3,4}x\d{3,4}|web-?dl|blu-?ray|bluray|hdtv|hdrip|webrip|bdrip|brrip|"
+    r"x264|x265|h\.?264|h\.?265|hevc|avc|aac|"
+    r"(?:ddp|dd\+?|e?ac-?3|dts(?:-?hd)?|truehd|atmos)\s*\d?(?:[\s.]\d)?|"
+    r"(?<!\d)\d[\s.]\d(?!\d)|10bit|8bit|"
+    r"multi(?:\s*audio)?|dual(?:\s*audio)?|esub|subs?|softsubs?|hardsubs?|"
+    r"(?<![\w])(?:bd|remux|encode)(?![\w]))"
+)
+_RELEASE_GROUP_RE = re.compile(r"\[[^\]]{1,40}\]")
+_YEAR_RE = re.compile(r"(?:^|[\s._\-(])((?:19|20)\d{2})(?:[\s._\-)]|$)")
+
+
+def extract_absolute_episode(filename: str, parsed: dict | None = None) -> int | None:
+    """Return absolute episode number when no season is present."""
+    parsed = parsed or {}
+    try:
+        if parsed.get("season") is not None and int(parsed.get("season")) > 0:
+            return None
+    except (TypeError, ValueError):
+        if parsed.get("season") is not None:
+            return None
+    if _SEASON_EP_RE.search(filename or ""):
+        return None
+
+    ep = parsed.get("episode")
+    if isinstance(ep, list):
+        return None
+    if ep is not None:
+        try:
+            return int(ep)
+        except (TypeError, ValueError):
+            pass
+
+    name = filename or ""
+    cleaned = re.sub(r"\.[a-z0-9]{2,4}$", " ", name, flags=re.I)
+    cleaned = _RELEASE_GROUP_RE.sub(" ", cleaned)
+    cleaned = _RES_WITH_P_RE.sub(" ", cleaned)
+    if not _RES_WITH_P_RE.search(name):
+        cleaned = _RES_BARE_TRAILING_RE.sub(" ", cleaned)
+    cleaned = _QUALITY_TOKEN_RE.sub(" ", cleaned)
+    cleaned = _YEAR_RE.sub(" ", cleaned)
+    cleaned = re.sub(r"[\s._-]+", " ", cleaned).strip()
+
+    prefixed = re.findall(r"(?i)(?:^|\s)(?:e|ep|episode)\s*0*(\d{1,4})(?:\s|$)", cleaned)
+    if prefixed:
+        return int(prefixed[-1])
+
+    bare = re.findall(r"(?:^|\s)(0*\d{1,4})(?:\s|$)", cleaned)
+    candidates = []
+    for x in bare:
+        try:
+            n = int(x)
+        except ValueError:
+            continue
+        if n < 1:
+            continue
+        candidates.append(n)
+    if not candidates:
+        return None
+    long = [n for n in candidates if n >= 100]
+    if long:
+        return long[-1]
+    return candidates[-1]
+
+
+def clean_anime_search_title(title: str, absolute_ep: int | None = None) -> str:
+    """Strip absolute episode / release-group noise from a title used for provider search."""
+    t = (title or "").strip()
+    if not t:
+        return t
+    t = _RELEASE_GROUP_RE.sub(" ", t)
+    t = re.sub(r"[\s._]+", " ", t).strip()
+    if absolute_ep is not None:
+        t = re.sub(
+            rf"(?i)\s*[-–—]?\s*(?:e|ep|episode)?\s*0*{int(absolute_ep)}\s*$",
+            "",
+            t,
+        ).strip()
+    if not _SEASON_EP_RE.search(t):
+        t2 = re.sub(r"(?i)\s*[-–—]?\s*(?:e|ep|episode)?\s*0*\d{2,4}\s*$", "", t).strip()
+        if t2:
+            t = t2
+    return t or (title or "").strip()
+
+
+def is_absolute_episode(parsed: dict, filename: str = "") -> bool:
+    """True when we have an episode number but no season (orphan/absolute style)."""
+    try:
+        if parsed.get("season") is not None and int(parsed.get("season")) > 0:
+            return False
+    except (TypeError, ValueError):
+        if parsed.get("season") is not None:
+            return False
+    if _SEASON_EP_RE.search(filename or ""):
+        return False
+    if parsed.get("episode") is not None and not isinstance(parsed.get("episode"), list):
+        return True
+    return extract_absolute_episode(filename, parsed) is not None
+
+
 def parse_media_name(name: str) -> dict:
     try:
         ptn = PTN.parse(name) or {}
@@ -121,10 +230,30 @@ def parse_media_name(name: str) -> dict:
         g = _guessit(name)
         parsed["title"] = parsed["title"] or _first(g.get("title"))
         parsed["year"] = parsed["year"] or _first(g.get("year"))
-        parsed["season"] = parsed["season"] or _first(g.get("season"))
-        parsed["episode"] = parsed["episode"] or _first(g.get("episode"))
+        if parsed["season"] is None and parsed["episode"] is None:
+            has_anchor = bool(
+                _EXPLICIT_SXXEXX_RE.search(name)
+                or _EXPLICIT_NXNN_RE.search(name)
+                or _EXPLICIT_SEASON_WORD_RE.search(name)
+            )
+            if has_anchor:
+                g_season = _first(g.get("season"))
+                if g_season is not None:
+                    try:
+                        g_season_int = int(g_season)
+                    except (TypeError, ValueError):
+                        g_season_int = None
+                    if g_season_int is not None and g_season_int > 0:
+                        parsed["season"] = g_season_int
+                parsed["episode"] = _first(g.get("episode"))
         parsed["quality"] = parsed["quality"] or _first(g.get("screen_size"))
     except Exception:
+        pass
+
+    try:
+        if parsed.get("season") is not None and int(parsed["season"]) == 0:
+            parsed["season"] = None
+    except (TypeError, ValueError):
         pass
 
     return parsed
@@ -541,6 +670,46 @@ def _pick_trailer(videos) -> str:
     return str((official or pool)[0].key or "")
 
 
+def _extract_tmdb_movie_certification(movie) -> str | None:
+    release_dates = getattr(movie, "release_dates", None)
+    results = getattr(release_dates, "results", None)
+    if results is None and isinstance(release_dates, dict):
+        results = release_dates.get("results")
+    fallback = None
+    for entry in results or []:
+        iso = entry.get("iso_3166_1") if isinstance(entry, dict) else getattr(entry, "iso_3166_1", None)
+        items = entry.get("release_dates") if isinstance(entry, dict) else getattr(entry, "release_dates", None)
+        for rd in items or []:
+            cert = rd.get("certification") if isinstance(rd, dict) else getattr(rd, "certification", None)
+            cert = str(cert or "").strip()
+            if not cert:
+                continue
+            if str(iso or "").upper() == "US":
+                return cert
+            if fallback is None:
+                fallback = cert
+    return fallback
+
+
+def _extract_tmdb_tv_certification(tv) -> str | None:
+    content_ratings = getattr(tv, "content_ratings", None)
+    results = getattr(content_ratings, "results", None)
+    if results is None and isinstance(content_ratings, dict):
+        results = content_ratings.get("results")
+    fallback = None
+    for entry in results or []:
+        iso = entry.get("iso_3166_1") if isinstance(entry, dict) else getattr(entry, "iso_3166_1", None)
+        rating = entry.get("rating") if isinstance(entry, dict) else getattr(entry, "rating", None)
+        rating = str(rating or "").strip()
+        if not rating:
+            continue
+        if str(iso or "").upper() == "US":
+            return rating
+        if fallback is None:
+            fallback = rating
+    return fallback
+
+
 async def _tmdb_movie_details(movie_id):
     if movie_id in TMDB_DETAILS_CACHE:
         return TMDB_DETAILS_CACHE[movie_id]
@@ -548,7 +717,7 @@ async def _tmdb_movie_details(movie_id):
     async def fetch():
         async with API_SEMAPHORE:
             details = await tmdb.movie(movie_id).details(
-                append_to_response="external_ids,credits,videos"
+                append_to_response="external_ids,credits,videos,release_dates"
             )
             images = await tmdb.movie(movie_id).images()
             details.images = images
@@ -568,7 +737,7 @@ async def _tmdb_tv_details(tv_id):
     async def fetch():
         async with API_SEMAPHORE:
             details = await tmdb.tv(tv_id).details(
-                append_to_response="external_ids,credits,videos"
+                append_to_response="external_ids,credits,videos,content_ratings"
             )
             images = await tmdb.tv(tv_id).images()
             details.images = images
@@ -682,6 +851,11 @@ async def metadata(
     title = parsed.get("title")
     season = parsed.get("season")
     episode = parsed.get("episode")
+    try:
+        if season is not None and int(season) == 0:
+            season = None
+    except (TypeError, ValueError):
+        pass
     if not season and episode and season_hint is not None:
         try:
             season = int(season_hint)
@@ -697,6 +871,19 @@ async def metadata(
         if not is_season_pack:
             LOGGER.warning(f"Missing episode in {filename}: {parsed}")
             return None
+
+    absolute = False
+    if episode is None and not season:
+        abs_ep = extract_absolute_episode(metadata_filename, parsed)
+        if abs_ep is not None:
+            episode = abs_ep
+            absolute = True
+            parsed["episode"] = abs_ep
+    elif not season and is_absolute_episode(parsed, metadata_filename):
+        absolute = True
+        if episode is None:
+            episode = extract_absolute_episode(metadata_filename, parsed)
+
     if not quality:
         quality = "SD"
 
@@ -705,6 +892,9 @@ async def metadata(
     if not title:
         LOGGER.info(f"No title parsed from: {filename} (parsed={parsed})")
         return None
+
+    if absolute and episode is not None:
+        title = clean_anime_search_title(title, int(episode))
 
 
     default_id = None
@@ -761,6 +951,36 @@ async def metadata(
                 match_details,
                 filename,
             )
+        elif absolute and episode:
+            LOGGER.info(f"Fetching Anime/TV metadata (absolute): {title} E{int(episode)}")
+            if not explicit_default_id:
+                anime_result = await fetch_anime_metadata(
+                    title, None, int(episode), encoded_string, year, quality, absolute=True
+                )
+                if anime_result:
+                    result = _attach_match_details(anime_result, None, filename)
+                    result["group_key"] = group_key
+                    result["part_number"] = part_number
+                    return result
+            match_details = None
+            candidate = None
+            if not explicit_default_id and not default_id:
+                candidate, match_details = await resolve_tv_match(title, 1, int(episode), year, raw_title=filename, parsed=parsed)
+                if candidate:
+                    default_id = candidate.imdb_id or candidate.tmdb_id
+            if default_id or anime_channel:
+                fetched = await fetch_tv_metadata(title, 1, int(episode), encoded_string, year, quality, default_id)
+                result = _attach_match_details(
+                    _preserve_candidate_identity(fetched, candidate),
+                    match_details,
+                    filename,
+                )
+                if result is not None:
+                    result["group_key"] = group_key
+                    result["part_number"] = part_number
+                    return result
+            set_match_failure(channel, msg_id, match_details or {"match_rejection_reason": "anime_absolute_match_failed"})
+            return None
         elif season:
             LOGGER.info(f"Fetching TV season-pack metadata: {title} S{season}")
             match_details = None
@@ -1026,6 +1246,8 @@ async def fetch_tv_metadata(title, season, episode, encoded_string, year=None, q
             "media_type": "tv",
             "cast": cast,
             "runtime": str(runtime),
+            "certification": _extract_tmdb_tv_certification(tv),
+            "is_adult": bool(getattr(tv, "adult", False)),
 
             "season_number": season,
             "episode_number": episode,
@@ -1355,6 +1577,8 @@ async def fetch_selected_tv_metadata(selected_id: str) -> dict | None:
             "cast": cast,
             "runtime": str(runtime),
             "media_type": "tv",
+            "certification": _extract_tmdb_tv_certification(tv),
+            "is_adult": bool(getattr(tv, "adult", False)),
         }
 
     images = format_imdb_images(imdb_id)
@@ -1504,6 +1728,8 @@ async def fetch_movie_metadata(title, encoded_string, year=None, quality=None, d
             "genres": [g.name for g in (movie.genres or [])],
             "quality": quality,
             "encoded_string": encoded_string,
+            "certification": _extract_tmdb_movie_certification(movie),
+            "is_adult": bool(getattr(movie, "adult", False)),
         }
 
     # =======================================================

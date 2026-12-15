@@ -1449,6 +1449,11 @@ class ByteStreamer:
                     await q.put((None, None))
                     return
 
+                if request and await request.is_disconnected():
+                    stop_event.set()
+                    await q.put((None, None))
+                    return
+
                 next_to_schedule = 0
                 results_buffer = {}
                 next_to_put = 0
@@ -1459,6 +1464,9 @@ class ByteStreamer:
                 if burst_enabled and offset == 0:
                     initial = min(part_count, max(max_parallel, len(session_pool)))
                 for i in range(initial):
+                    if stop_event.is_set() or (request and await request.is_disconnected()):
+                        stop_event.set()
+                        break
                     seq = next_to_schedule
                     off = offset + seq * chunk_size
                     task = asyncio.create_task(fetch_chunk_with_retries(seq, off))
@@ -1468,6 +1476,9 @@ class ByteStreamer:
                 while next_to_put < part_count:
                     if stop_event.is_set():
                         break
+                    if request and await request.is_disconnected():
+                        stop_event.set()
+                        break
 
                     if not scheduled_tasks:
                         eff_prefetch_0 = max(1, int(registry_entry.get("effective_prefetch") or prefetch))
@@ -1476,6 +1487,9 @@ class ByteStreamer:
                             # before scheduling more (never blocks the stream).
                             await asyncio.sleep(0.05)
                             continue
+                        if stop_event.is_set() or (request and await request.is_disconnected()):
+                            stop_event.set()
+                            break
                         seq = next_to_schedule
                         off = offset + seq * chunk_size
                         task = asyncio.create_task(fetch_chunk_with_retries(seq, off))
@@ -1520,6 +1534,9 @@ class ByteStreamer:
                             if next_to_schedule < part_count:
                                 eff_prefetch = max(1, int(registry_entry.get("effective_prefetch") or prefetch))
                                 if (next_to_schedule - next_to_put) < (eff_prefetch + max_parallel):
+                                    if stop_event.is_set() or (request and await request.is_disconnected()):
+                                        stop_event.set()
+                                        break
                                     seq = next_to_schedule
                                     off = offset + seq * chunk_size
                                     task = asyncio.create_task(fetch_chunk_with_retries(seq, off))

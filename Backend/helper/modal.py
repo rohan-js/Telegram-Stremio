@@ -34,6 +34,10 @@ class QualityDetail(BaseModel):
     torrent_file_msg_id: Optional[int] = None
     local_rel_path: Optional[str] = None
     local_size: Optional[int] = None
+    dc_id: Optional[int] = None
+    file_size: Optional[int] = None
+    mime_type: Optional[str] = None
+    media_info: Optional[dict] = None
     # Who put this file in the Telegram channel (Insets: admin Insights).
     # {"id": int|None, "name": str, "username": str|None,
     #  "kind": "user"|"channel"|"forward", "forwarded_from": str|None}
@@ -117,6 +121,8 @@ class TVShowSchema(BaseModel):
     allowed_tokens: Optional[List[str]] = Field(default_factory=list)
     exclusive_catalog_id: Optional[str] = None
     exclusive_searchable: Optional[bool] = False
+    certification: Optional[str] = None
+    is_adult: bool = False
 
 
 # ---------------------------
@@ -151,3 +157,5 @@ class MovieSchema(BaseModel):
     allowed_tokens: Optional[List[str]] = Field(default_factory=list)
     exclusive_catalog_id: Optional[str] = None
     exclusive_searchable: Optional[bool] = False
+    certification: Optional[str] = None
+    is_adult: bool = False

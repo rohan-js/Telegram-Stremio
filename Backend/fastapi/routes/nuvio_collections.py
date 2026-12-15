@@ -23,7 +23,11 @@ from fastapi import APIRouter, Depends
 from Backend.config import Telegram
 from Backend import db
 from Backend.fastapi.security.tokens import verify_token
-from Backend.fastapi.routes.stremio_routes import _media_visible_to_token, _token_can_view
+from Backend.fastapi.routes.stremio_routes import (
+    _media_passes_parental,
+    _media_visible_to_token,
+    _token_can_view,
+)
 
 router = APIRouter(prefix="/stremio", tags=["Nuvio"])
 
@@ -34,6 +38,8 @@ BASE_URL = Telegram.BASE_URL
 #----- equivalent, expressed through the fork's checks).
 def _nuvio_item_visible(catalog: dict, item: dict, token_data: Optional[dict]) -> bool:
     if not _token_can_view(catalog.get("visibility") or "public", catalog.get("allowed_tokens") or [], token_data):
+        return False
+    if not _media_passes_parental(item, token_data):
         return False
     return _media_visible_to_token(item, token_data, catalog_id=str(catalog.get("_id")))
 

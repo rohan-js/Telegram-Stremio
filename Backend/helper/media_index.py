@@ -886,6 +886,17 @@ async def _do_build_media_index(
             big_offset = file_size - want
             big_tail, big_tail_base = await _fetch(big_offset, want)
             if big_tail:
+                try:
+                    await TAIL_CACHE.put_tail(key[0], key[1], big_tail_base, big_tail)
+                except Exception:
+                    pass
+                try:
+                    from Backend.helper import spill_cache
+                    uid = getattr(file_id, "unique_id", None) or ""
+                    if uid and spill_cache.spill_enabled():
+                        spill_cache.enqueue_spill(key[0], key[1], uid, big_tail_base, big_tail)
+                except Exception:
+                    pass
                 if container in ("", "mp4"):
                     idx = parse_mp4_index(head_bytes, big_tail, file_size)
                 if idx is None and container == "":
@@ -967,6 +978,26 @@ async def _persist_index(key: Tuple[int, int], idx: MediaIndex) -> None:
         )
     except Exception as exc:
         LOGGER.debug("MediaIndex persist failed for %s: %s", key, exc)
+
+
+async def get_persisted_duration_sec(chat_id: int, msg_id: int) -> Optional[float]:
+    """Return duration_sec from RAM index cache or Mongo media_indexes projection."""
+    try:
+        idx = await get_media_index(chat_id, msg_id)
+        if idx is not None and idx.duration_sec and idx.duration_sec > 0:
+            return float(idx.duration_sec)
+        from Backend import db
+
+        doc = await db.dbs["tracking"]["media_indexes"].find_one(
+            {"_id": f"{int(chat_id)}:{int(msg_id)}"},
+            {"duration_sec": 1},
+        )
+        if doc and doc.get("duration_sec"):
+            dur = float(doc["duration_sec"])
+            return dur if dur > 0 else None
+    except Exception as exc:
+        LOGGER.debug("MediaIndex duration lookup failed for (%s, %s): %s", chat_id, msg_id, exc)
+    return None
 
 
 async def _load_persisted_index(key: Tuple[int, int]) -> Optional[MediaIndex]:

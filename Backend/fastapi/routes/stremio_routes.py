@@ -3,6 +3,7 @@ import re
 import time
 from collections import OrderedDict
 from fastapi import APIRouter, HTTPException, Depends, Request, Response
+from fastapi.responses import HTMLResponse
 from fastapi.templating import Jinja2Templates
 from typing import Optional
 from urllib.parse import unquote, quote
@@ -20,7 +21,7 @@ from Backend.helper.stream_formatter import format_stream
 from Backend.fastapi.themes import get_theme, theme_key
 import PTN
 from datetime import datetime, timezone, timedelta
-from Backend.fastapi.security.tokens import verify_token
+from Backend.fastapi.security.tokens import verify_token, sign_stream_url
 from Backend.helper.encrypt import encode_string
 from Backend.helper.analytics import client_ip_from, record_client
 from Backend.helper.global_search import global_search, is_global_search_enabled
@@ -526,6 +527,67 @@ def apply_stremio_no_cache(response: Response) -> None:
     response.headers["Surrogate-Control"] = "no-store"
 
 
+_CERT_RANK = {
+    "TV-Y": 0, "G": 0, "TV-G": 0,
+    "TV-Y7": 1, "PG": 1, "TV-PG": 1,
+    "PG-13": 2, "TV-14": 2,
+    "R": 3, "TV-MA": 3,
+    "NC-17": 4,
+}
+
+
+def _is_personal_token(token_data: dict | None) -> bool:
+    if not token_data or token_data.get("shared"):
+        return False
+    tok = token_data.get("token") or ""
+    default_tok = getattr(Telegram, "DEFAULT_ADDON_TOKEN", "") or ""
+    if default_tok and tok == default_tok:
+        return False
+    return token_data.get("user_id") is not None
+
+
+def _media_passes_parental(media: dict | None, token_data: dict | None) -> bool:
+    if not media:
+        return False
+    cfg = (token_data or {}).get("config") or {}
+    kids_only = bool(cfg.get("kids_only"))
+    exclude_genres = {str(g).strip().lower() for g in (cfg.get("exclude_genres") or []) if str(g).strip()}
+    max_cert = str(cfg.get("max_certification") or "").strip().upper()
+    if not kids_only and not exclude_genres and not max_cert:
+        return True
+
+    genres = {str(g).strip().lower() for g in (media.get("genres") or []) if str(g).strip()}
+    if exclude_genres and (genres & exclude_genres):
+        return False
+
+    media_cert = str(media.get("certification") or media.get("rating_mpaa") or "").strip().upper()
+    if kids_only:
+        if genres & {"horror", "erotic", "adult"}:
+            return False
+        if not (genres & {"family", "animation", "kids"}) and media_cert not in {"G", "TV-Y", "TV-Y7", "TV-G", "PG", "TV-PG"}:
+            return False
+        if media_cert and media_cert in _CERT_RANK and _CERT_RANK[media_cert] > _CERT_RANK["PG"]:
+            return False
+
+    if max_cert and max_cert in _CERT_RANK and media_cert and media_cert in _CERT_RANK:
+        if _CERT_RANK[media_cert] > _CERT_RANK[max_cert]:
+            return False
+
+    return True
+
+
+def _maybe_sign_url(url: str, kind: str, token: str, item_id: str) -> str:
+    settings = SettingsManager.current()
+    if not getattr(settings, "signed_urls_enabled", False):
+        return url
+    secret = settings.session_secret or getattr(Telegram, "SESSION_SECRET", "") or ""
+    ttl = max(60, int(getattr(settings, "signed_urls_ttl_sec", 21600) or 21600))
+    exp = int(time.time()) + ttl
+    sig = sign_stream_url(kind, token, item_id, exp, secret)
+    sep = "&" if "?" in url else "?"
+    return f"{url}{sep}exp={exp}&sig={sig}"
+
+
 def _token_can_view(mode: str | None, allowed_tokens: list | None, token_data: dict) -> bool:
     mode = mode or "public"
     if mode == "public":
@@ -543,6 +605,8 @@ def _media_visible_to_token(
     catalog_id: str | None = None,
 ) -> bool:
     if not media:
+        return False
+    if not _media_passes_parental(media, token_data):
         return False
     exclusive_catalog_id = str(media.get("exclusive_catalog_id") or "")
     inside_exclusive_catalog = bool(catalog_id and exclusive_catalog_id == str(catalog_id))
@@ -615,6 +679,40 @@ async def get_manifest(request: Request, token: str, response: Response, token_d
                 "extraSupported": ["genre", "skip", "search"]
             }
         ]
+        if _is_personal_token(token_data):
+            catalogs.insert(0, {
+                "type": "series",
+                "id": "continue_watching",
+                "name": "Continue Watching",
+                "extra": [{"name": "skip"}],
+                "extraSupported": ["skip"],
+            })
+            catalogs.insert(0, {
+                "type": "movie",
+                "id": "continue_watching",
+                "name": "Continue Watching",
+                "extra": [{"name": "skip"}],
+                "extraSupported": ["skip"],
+            })
+        for smart_id, smart_name in (
+            ("smart_4k", "4K Ultra HD"),
+            ("smart_high_rated", "Top Rated"),
+            ("smart_kids", "Kids & Family"),
+        ):
+            catalogs.append({
+                "type": "movie",
+                "id": smart_id,
+                "name": smart_name,
+                "extra": [{"name": "genre", "isRequired": False, "options": GENRES}, {"name": "skip"}],
+                "extraSupported": ["genre", "skip"],
+            })
+            catalogs.append({
+                "type": "series",
+                "id": smart_id,
+                "name": f"{smart_name} Series",
+                "extra": [{"name": "genre", "isRequired": False, "options": GENRES}, {"name": "skip"}],
+                "extraSupported": ["genre", "skip"],
+            })
 
         try:
             custom_catalogs = await db.get_custom_catalogs(visible_only=True)
@@ -846,7 +944,16 @@ async def _addon_catalogs_for_token(token_data: dict) -> list:
         {"id": "latest_series", "name": "Latest Series", "type": "series"},
         {"id": "top_movies", "name": "Popular Movies", "type": "movie"},
         {"id": "top_series", "name": "Popular Series", "type": "series"},
+        {"id": "smart_4k", "name": "4K Ultra HD", "type": "movie"},
+        {"id": "smart_4k", "name": "4K Ultra HD Series", "type": "series"},
+        {"id": "smart_high_rated", "name": "Top Rated", "type": "movie"},
+        {"id": "smart_high_rated", "name": "Top Rated Series", "type": "series"},
+        {"id": "smart_kids", "name": "Kids & Family", "type": "movie"},
+        {"id": "smart_kids", "name": "Kids & Family Series", "type": "series"},
     ]
+    if _is_personal_token(token_data):
+        catalogs.insert(0, {"id": "continue_watching", "name": "Continue Watching", "type": "series"})
+        catalogs.insert(0, {"id": "continue_watching", "name": "Continue Watching", "type": "movie"})
     try:
         for catalog in await db.get_custom_catalogs(visible_only=True):
             if not _token_can_view(catalog.get("visibility") or "public", catalog.get("allowed_tokens") or [], token_data):
@@ -891,17 +998,29 @@ async def get_addon_config(token: str, token_data: dict = Depends(verify_token))
 
 @router.post("/{token}/addon-config")
 async def save_addon_config(token: str, payload: dict, token_data: dict = Depends(verify_token)):
-    allowed_keys = {"quality_filter", "quality_sort", "hidden_catalogs", "catalog_order"}
+    allowed_keys = {
+        "quality_filter",
+        "quality_sort",
+        "hidden_catalogs",
+        "catalog_order",
+        "max_certification",
+        "exclude_genres",
+        "kids_only",
+    }
     config = {k: payload.get(k) for k in allowed_keys if k in payload}
     if "quality_filter" in config:
         qf = config["quality_filter"]
         config["quality_filter"] = [str(x) for x in (qf if isinstance(qf, list) else [qf])]
     if "quality_sort" in config and config["quality_sort"] not in ("asc", "desc"):
         raise HTTPException(status_code=400, detail="quality_sort must be 'asc' or 'desc'")
-    for key in ("hidden_catalogs", "catalog_order"):
+    for key in ("hidden_catalogs", "catalog_order", "exclude_genres"):
         if key in config:
             val = config[key]
-            config[key] = [str(x) for x in (val if isinstance(val, list) else [val])]
+            config[key] = [str(x).strip() for x in (val if isinstance(val, list) else [val]) if str(x).strip()]
+    if "max_certification" in config:
+        config["max_certification"] = str(config["max_certification"] or "").strip().upper()
+    if "kids_only" in config:
+        config["kids_only"] = bool(config["kids_only"])
     await db.set_token_config(token, config)
     return {"ok": True, "config": config}
 
@@ -993,7 +1112,18 @@ async def get_catalog(token: str, media_type: str, id: str, response: Response, 
         }
 
     try:
-        if id.startswith("custom_"):
+        if id == "continue_watching":
+            if not _is_personal_token(token_data):
+                return {
+                    "metas": [],
+                    "cacheMaxAge": 0,
+                    "staleRevalidate": 0,
+                    "staleError": 0,
+                }
+            cw_items = await db.get_continue_watching(token, media_type=media_type, limit=30)
+            visible_cw = _filter_visible_media(cw_items, token_data)
+            items = visible_cw[stremio_skip : stremio_skip + PAGE_SIZE]
+        elif id.startswith("custom_"):
             catalog_id = id.removeprefix("custom_")
             catalog = await db.get_custom_catalog(catalog_id)
             if (
@@ -1033,7 +1163,20 @@ async def get_catalog(token: str, media_type: str, id: str, response: Response, 
                 allow_searchable_exclusive=True,
             )
         else:
-            if "latest" in id:
+            extra_filter = None
+            if id == "smart_4k":
+                if media_type == "movie":
+                    extra_filter = {"telegram.quality": {"$regex": "2160p|4k|uhd", "$options": "i"}}
+                else:
+                    extra_filter = {"seasons.episodes.telegram.quality": {"$regex": "2160p|4k|uhd", "$options": "i"}}
+                sort_params = [("updated_on", "desc")]
+            elif id == "smart_high_rated":
+                extra_filter = {"rating": {"$gte": 7.5}}
+                sort_params = [("rating", "desc")]
+            elif id == "smart_kids":
+                extra_filter = {"genres": {"$in": ["Family", "Animation", "Kids"]}}
+                sort_params = [("rating", "desc")]
+            elif "latest" in id:
                 # Immutable Telegram message numbers: upload order survives
                 # wipe/re-index (updated_on is rewritten by every re-scan,
                 # which permanently scrambled the Latest shelf).
@@ -1048,12 +1191,12 @@ async def get_catalog(token: str, media_type: str, id: str, response: Response, 
 
             if media_type == "movie":
                 data = await db.sort_movies(
-                    sort_params, page, PAGE_SIZE, genre_filter=genre_filter, projection=META_PROJECTION
+                    sort_params, page, PAGE_SIZE, genre_filter=genre_filter, projection=META_PROJECTION, extra_filter=extra_filter
                 )
                 items = _filter_visible_media(data.get("movies", []), token_data)
             else:
                 data = await db.sort_tv_shows(
-                    sort_params, page, PAGE_SIZE, genre_filter=genre_filter, projection=META_PROJECTION
+                    sort_params, page, PAGE_SIZE, genre_filter=genre_filter, projection=META_PROJECTION, extra_filter=extra_filter
                 )
                 items = _filter_visible_media(data.get("tv_shows", []), token_data)
     except Exception as e:
@@ -1410,7 +1553,15 @@ async def get_subtitles(
     if not _media_visible_to_token(media, token_data, allow_searchable_exclusive=True):
         return {"subtitles": []}
     subtitles = await get_subtitles_for(imdb_id, db_media_type, season_num, episode_num)
-    return {"subtitles": stremio_subtitle_entries(subtitles, token, BASE_URL)}
+    entries = stremio_subtitle_entries(subtitles, token, BASE_URL)
+    if getattr(SettingsManager.current(), "signed_urls_enabled", False):
+        prefix = f"/sub/{token}/"
+        for entry in entries:
+            u = str(entry.get("url") or "")
+            if prefix in u:
+                item_id = u.split(prefix, 1)[1].split("/", 1)[0]
+                entry["url"] = _maybe_sign_url(u, "sub", token, item_id)
+    return {"subtitles": entries}
 
 #----- Collect Global Search streams for a title/episode via IMDb lookup
 async def _global_streams_for(token: str, imdb_id: str, media_type: str, season_num: Optional[int], episode_num: Optional[int]) -> list:
@@ -1462,7 +1613,12 @@ async def _global_streams_for(token: str, imdb_id: str, media_type: str, season_
         global_stream = {
             "name": f"🌐 GLOBAL {quality}",
             "title": "\n".join(part for part in title_parts if part),
-            "url": f"{BASE_URL}/dl/{token}/{r.get('token')}/video.mkv",
+            "url": _maybe_sign_url(
+                f"{BASE_URL}/dl/{token}/{r.get('token')}/video.mkv",
+                "dl",
+                token,
+                str(r.get("token")),
+            ),
             "size_bytes": parse_size_to_bytes(r.get("size", "")),
             "_recommended": False,
         }
@@ -1591,7 +1747,8 @@ async def get_streams(
     # URLs embed it and quality_filter/quality_sort are per-token config.
     # ------------------------------------------------------------------
     _sl_cache_key = (str(token), str(media_type), str(id))
-    if bool(getattr(Telegram, "STREAM_LIST_CACHE_ENABLED", True)):
+    _signed_urls = getattr(SettingsManager.current(), "signed_urls_enabled", False)
+    if not _signed_urls and bool(getattr(Telegram, "STREAM_LIST_CACHE_ENABLED", True)):
         try:
             cached_payload = _stream_list_cache_get(_sl_cache_key)
             if cached_payload is not None:
@@ -1728,7 +1885,12 @@ async def get_streams(
             if not quality.get("id"):
                 continue
 
-            original_url = f"{BASE_URL}/dl/{token}/{quality.get('id')}/video.mkv"
+            original_url = _maybe_sign_url(
+                f"{BASE_URL}/dl/{token}/{quality.get('id')}/video.mkv",
+                "dl",
+                token,
+                str(quality.get("id")),
+            )
             proxy_url = f"{Telegram.HTTP_PROXY_URL}{original_url}" if Telegram.PROXY and Telegram.HTTP_PROXY_URL else None
 
             if Telegram.SHOW_PROXY_AND_NON_PROXY_BOTH and proxy_url:
@@ -1843,7 +2005,7 @@ async def get_streams(
         "staleRevalidate": 0,
         "staleError": 0,
     }
-    if bool(getattr(Telegram, "STREAM_LIST_CACHE_ENABLED", True)):
+    if not _signed_urls and bool(getattr(Telegram, "STREAM_LIST_CACHE_ENABLED", True)):
         try:
             _stream_list_cache_put(_sl_cache_key, payload)
         except Exception:
@@ -2153,3 +2315,83 @@ async def stremio_open(request: Request, media_type: str, id: str, season: int =
     </html>
     """
     return HTMLResponse(content=html_content)
+
+
+@router.get("/invite/{code}")
+async def invite_claim_page(code: str):
+    """Self-serve invite landing page for minting a new personal token."""
+    clean_code = "".join(ch for ch in str(code or "") if ch.isalnum())[:32]
+    html = f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Claim Invite - Telegram Stremio</title>
+    <style>
+        body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #0f0f13; color: #f4f4f5; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; padding: 16px; }}
+        .card {{ background: #18181f; border: 1px solid #2a2a35; border-radius: 14px; padding: 28px; max-width: 440px; width: 100%; }}
+        h1 {{ font-size: 1.35rem; margin: 0 0 8px; }}
+        p {{ color: #a1a1aa; font-size: 0.92rem; margin: 0 0 18px; }}
+        input {{ width: 100%; box-sizing: border-box; padding: 10px 12px; border-radius: 8px; border: 1px solid #333342; background: #0f0f13; color: #fff; margin-bottom: 12px; font-size: 0.95rem; }}
+        button {{ width: 100%; padding: 11px; border-radius: 8px; border: 0; background: #6366f1; color: #fff; font-weight: 600; cursor: pointer; font-size: 0.95rem; }}
+        .result {{ margin-top: 16px; padding: 12px; border-radius: 8px; background: #121218; border: 1px solid #2e2e3d; word-break: break-all; display: none; }}
+    </style>
+</head>
+<body>
+    <div class="card">
+        <h1>Claim Your Personal Addon</h1>
+        <p>Enter your name below to activate invite code <strong>{clean_code}</strong>.</p>
+        <input id="viewerName" type="text" placeholder="Your name (e.g. Alex)" maxlength="60" />
+        <button id="claimBtn" onclick="claimInvite()">Activate Invite</button>
+        <div id="result" class="result"></div>
+    </div>
+    <script>
+        async function claimInvite() {{
+            const btn = document.getElementById('claimBtn');
+            const out = document.getElementById('result');
+            const name = document.getElementById('viewerName').value.trim();
+            btn.disabled = true;
+            out.style.display = 'block';
+            out.textContent = 'Activating...';
+            try {{
+                const res = await fetch('/stremio/api/invite/claim', {{
+                    method: 'POST',
+                    headers: {{ 'Content-Type': 'application/json' }},
+                    body: JSON.stringify({{ code: {clean_code!r}, name: name }})
+                }});
+                const data = await res.json();
+                if (!res.ok) {{
+                    out.textContent = data.detail || 'Could not claim invite.';
+                    btn.disabled = false;
+                    return;
+                }}
+                out.innerHTML = '<strong>Manifest URL:</strong><br>' + data.manifest_url;
+            }} catch (e) {{
+                out.textContent = 'Request failed.';
+                btn.disabled = false;
+            }}
+        }}
+    </script>
+</body>
+</html>"""
+    return HTMLResponse(content=html)
+
+
+@router.post("/api/invite/claim")
+async def claim_invite_api(payload: dict):
+    """Self-serve endpoint to claim an invite code and mint a new personal token."""
+    code = str((payload or {}).get("code") or "").strip()
+    name = str((payload or {}).get("name") or "").strip()
+    if not code:
+        raise HTTPException(status_code=400, detail="Invite code is required")
+    claimed = await db.claim_invite_code(code, viewer_name=name)
+    if not claimed:
+        raise HTTPException(status_code=404, detail="Invalid, expired, or exhausted invite code")
+    token_doc = claimed["token"]
+    tok = token_doc["token"]
+    return {
+        "ok": True,
+        "token": tok,
+        "name": token_doc.get("name") or "",
+        "manifest_url": f"{BASE_URL}/stremio/{tok}/manifest.json",
+    }

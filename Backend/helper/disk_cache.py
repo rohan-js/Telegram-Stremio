@@ -92,6 +92,20 @@ def nginx_accel_redirect_uri(chat_id: int, msg_id: int, unique_id: str) -> str:
     return nginx_accel_location_prefix() + rel
 
 
+def range_relpath(chat_id: int, msg_id: int, unique_id: str) -> str:
+    h = _hash_key(chat_id, msg_id, unique_id)
+    return f"{h[:2]}/{h}.ranges.bin"
+
+
+def range_abspath(chat_id: int, msg_id: int, unique_id: str) -> Path:
+    return cache_root_dir() / range_relpath(chat_id, msg_id, unique_id)
+
+
+def range_redirect_uri(chat_id: int, msg_id: int, unique_id: str) -> str:
+    rel = range_relpath(chat_id, msg_id, unique_id).replace("\\", "/")
+    return nginx_accel_location_prefix() + rel
+
+
 def is_complete_cache_file(path: Path, expected_size: Optional[int] = None) -> bool:
     try:
         if not path.exists() or not path.is_file():
@@ -163,7 +177,7 @@ def _evict_lru_sync(root: Path, max_bytes: int) -> None:
         total = 0
         for dirpath, _, filenames in os.walk(root):
             for fn in filenames:
-                if fn.endswith(".part"):
+                if fn.endswith((".part", ".ranges.bin", ".extents.json", ".extents.json.tmp")):
                     continue
                 full = Path(dirpath) / fn
                 try:

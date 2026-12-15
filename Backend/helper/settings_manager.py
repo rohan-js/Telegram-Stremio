@@ -47,6 +47,21 @@ DEFAULTS: Dict[str, Any] = {
     "fanart_shuffle": False,
     "fanart_shuffle_interval": 5,
     "fanart_low_res_poster": True,
+    "smart_routing_probe_enabled": True,
+    "smart_routing_probe_trust_sec": 60.0,
+    "smart_routing_probe_overlap_sec": 0.4,
+    "smart_routing_hedge_enabled": True,
+    "smart_routing_hedge_delay_sec": 0.5,
+    "smart_routing_hedge_max_concurrent": 6,
+    "stream_picker_prebuffer_enabled": True,
+    "stream_list_cache_enabled": True,
+    "stream_list_cache_ttl_sec": 20,
+    "parallel": 1,
+    "pre_fetch": 1,
+    "signed_urls_enabled": False,
+    "signed_urls_ttl_sec": 21600,
+    "require_signed_urls": False,
+    "anomaly_alerts_enabled": True,
     "updated_at": None,
 }
 
@@ -74,6 +89,21 @@ def _seed_from_env() -> Dict[str, Any]:
             "content_requests_beta_only": bool(getattr(Telegram, "CONTENT_REQUESTS_BETA_ONLY", True)),
             "announce_new_content": bool(getattr(Telegram, "ANNOUNCE_NEW_CONTENT", False)),
             "announcement_channel": getattr(Telegram, "ANNOUNCEMENT_CHANNEL", ""),
+            "smart_routing_probe_enabled": bool(getattr(Telegram, "SMART_ROUTING_PROBE_ENABLED", True)),
+            "smart_routing_probe_trust_sec": float(getattr(Telegram, "SMART_ROUTING_PROBE_TRUST_SEC", 60.0) or 60.0),
+            "smart_routing_probe_overlap_sec": float(getattr(Telegram, "SMART_ROUTING_PROBE_OVERLAP_SEC", 0.4) or 0.4),
+            "smart_routing_hedge_enabled": bool(getattr(Telegram, "SMART_ROUTING_HEDGE_ENABLED", True)),
+            "smart_routing_hedge_delay_sec": float(getattr(Telegram, "SMART_ROUTING_HEDGE_DELAY_SEC", 0.5) or 0.5),
+            "smart_routing_hedge_max_concurrent": int(getattr(Telegram, "SMART_ROUTING_HEDGE_MAX_CONCURRENT", 6) or 6),
+            "stream_picker_prebuffer_enabled": bool(getattr(Telegram, "STREAM_PICKER_PREBUFFER_ENABLED", True)),
+            "stream_list_cache_enabled": bool(getattr(Telegram, "STREAM_LIST_CACHE_ENABLED", True)),
+            "stream_list_cache_ttl_sec": int(getattr(Telegram, "STREAM_LIST_CACHE_TTL_SEC", 20) or 20),
+            "parallel": max(1, min(4, int(getattr(Telegram, "PARALLEL", 1) or 1))),
+            "pre_fetch": max(1, min(2, int(getattr(Telegram, "PRE_FETCH", 1) or 1))),
+            "signed_urls_enabled": False,
+            "signed_urls_ttl_sec": 21600,
+            "require_signed_urls": False,
+            "anomaly_alerts_enabled": True,
         }
     )
     return seed
@@ -218,6 +248,66 @@ class Settings:
     def maintenance_mode(self) -> bool:
         return bool(self._data.get("maintenance_mode", False))
 
+    @property
+    def smart_routing_probe_enabled(self) -> bool:
+        return bool(self._data.get("smart_routing_probe_enabled", True))
+
+    @property
+    def smart_routing_probe_trust_sec(self) -> float:
+        return float(self._data.get("smart_routing_probe_trust_sec", 60.0))
+
+    @property
+    def smart_routing_probe_overlap_sec(self) -> float:
+        return float(self._data.get("smart_routing_probe_overlap_sec", 0.4))
+
+    @property
+    def smart_routing_hedge_enabled(self) -> bool:
+        return bool(self._data.get("smart_routing_hedge_enabled", True))
+
+    @property
+    def smart_routing_hedge_delay_sec(self) -> float:
+        return float(self._data.get("smart_routing_hedge_delay_sec", 0.5))
+
+    @property
+    def smart_routing_hedge_max_concurrent(self) -> int:
+        return int(self._data.get("smart_routing_hedge_max_concurrent", 6))
+
+    @property
+    def stream_picker_prebuffer_enabled(self) -> bool:
+        return bool(self._data.get("stream_picker_prebuffer_enabled", True))
+
+    @property
+    def stream_list_cache_enabled(self) -> bool:
+        return bool(self._data.get("stream_list_cache_enabled", True))
+
+    @property
+    def stream_list_cache_ttl_sec(self) -> int:
+        return int(self._data.get("stream_list_cache_ttl_sec", 20))
+
+    @property
+    def parallel(self) -> int:
+        return int(self._data.get("parallel", 1))
+
+    @property
+    def pre_fetch(self) -> int:
+        return int(self._data.get("pre_fetch", 1))
+
+    @property
+    def signed_urls_enabled(self) -> bool:
+        return bool(self._data.get("signed_urls_enabled", False))
+
+    @property
+    def signed_urls_ttl_sec(self) -> int:
+        return int(self._data.get("signed_urls_ttl_sec", 21600))
+
+    @property
+    def require_signed_urls(self) -> bool:
+        return bool(self._data.get("require_signed_urls", False))
+
+    @property
+    def anomaly_alerts_enabled(self) -> bool:
+        return bool(self._data.get("anomaly_alerts_enabled", True))
+
 
 class SettingsManager:
     _current: Settings | None = None
@@ -271,6 +361,17 @@ class SettingsManager:
         Telegram.CONTENT_REQUESTS_BETA_ONLY = bool(data.get("content_requests_beta_only", True))
         Telegram.ANNOUNCE_NEW_CONTENT = bool(data.get("announce_new_content", False))
         Telegram.ANNOUNCEMENT_CHANNEL = str(data.get("announcement_channel") or "")
+        Telegram.SMART_ROUTING_PROBE_ENABLED = bool(data.get("smart_routing_probe_enabled", True))
+        Telegram.SMART_ROUTING_PROBE_TRUST_SEC = max(0.0, min(600.0, float(data.get("smart_routing_probe_trust_sec") if data.get("smart_routing_probe_trust_sec") is not None else 60.0)))
+        Telegram.SMART_ROUTING_PROBE_OVERLAP_SEC = max(0.0, min(5.0, float(data.get("smart_routing_probe_overlap_sec") if data.get("smart_routing_probe_overlap_sec") is not None else 0.4)))
+        Telegram.SMART_ROUTING_HEDGE_ENABLED = bool(data.get("smart_routing_hedge_enabled", True))
+        Telegram.SMART_ROUTING_HEDGE_DELAY_SEC = max(0.1, min(5.0, float(data.get("smart_routing_hedge_delay_sec") if data.get("smart_routing_hedge_delay_sec") is not None else 0.5)))
+        Telegram.SMART_ROUTING_HEDGE_MAX_CONCURRENT = max(1, min(16, int(data.get("smart_routing_hedge_max_concurrent") or 6)))
+        Telegram.STREAM_PICKER_PREBUFFER_ENABLED = bool(data.get("stream_picker_prebuffer_enabled", True))
+        Telegram.STREAM_LIST_CACHE_ENABLED = bool(data.get("stream_list_cache_enabled", True))
+        Telegram.STREAM_LIST_CACHE_TTL_SEC = max(1, min(300, int(data.get("stream_list_cache_ttl_sec") or 20)))
+        Telegram.PARALLEL = max(1, min(4, int(data.get("parallel") or 1)))
+        Telegram.PRE_FETCH = max(1, min(2, int(data.get("pre_fetch") or 1)))
 
     @classmethod
     def secret_statuses(cls) -> List[Dict[str, Any]]:
@@ -390,6 +491,40 @@ class SettingsManager:
             raise ValueError("Fanart Shuffle Interval must be a non-negative number of minutes.") from exc
         if merged.get("global_search") and not await cls._session_configured():
             merged["global_search"] = False
+
+        # Clamp hot-reloadable streaming & security knobs to safe ranges.
+        def _clamp_int(key: str, default: int, lo: int, hi: int) -> int:
+            try:
+                val = int(merged.get(key) if merged.get(key) is not None else default)
+            except (TypeError, ValueError):
+                val = default
+            return max(lo, min(hi, val))
+
+        def _clamp_float(key: str, default: float, lo: float, hi: float) -> float:
+            try:
+                val = float(merged.get(key) if merged.get(key) is not None else default)
+            except (TypeError, ValueError):
+                val = default
+            return max(lo, min(hi, val))
+
+        merged["parallel"] = _clamp_int("parallel", 1, 1, 4)
+        merged["pre_fetch"] = _clamp_int("pre_fetch", 1, 1, 2)
+        merged["smart_routing_probe_trust_sec"] = _clamp_float("smart_routing_probe_trust_sec", 60.0, 0.0, 600.0)
+        merged["smart_routing_probe_overlap_sec"] = _clamp_float("smart_routing_probe_overlap_sec", 0.4, 0.0, 5.0)
+        merged["smart_routing_hedge_delay_sec"] = _clamp_float("smart_routing_hedge_delay_sec", 0.5, 0.1, 5.0)
+        merged["smart_routing_hedge_max_concurrent"] = _clamp_int("smart_routing_hedge_max_concurrent", 6, 1, 16)
+        merged["stream_list_cache_ttl_sec"] = _clamp_int("stream_list_cache_ttl_sec", 20, 1, 300)
+        merged["signed_urls_ttl_sec"] = _clamp_int("signed_urls_ttl_sec", 21600, 60, 86400)
+        for bool_key in (
+            "smart_routing_probe_enabled",
+            "smart_routing_hedge_enabled",
+            "stream_picker_prebuffer_enabled",
+            "stream_list_cache_enabled",
+            "signed_urls_enabled",
+            "require_signed_urls",
+            "anomaly_alerts_enabled",
+        ):
+            merged[bool_key] = bool(merged.get(bool_key, DEFAULTS[bool_key]))
 
         await db.save_settings(merged)
         cls._current = Settings(merged)

@@ -196,7 +196,9 @@ async def media_exists(media_type: str, tmdb_id=None, imdb_id=None, title: str =
     return False
 
 
-async def submit_request(*, media_type, tmdb_id, imdb_id, title, year, poster, client_ip) -> dict:
+async def submit_request(
+    *, media_type, tmdb_id, imdb_id, title, year, poster, client_ip, user_id: int | None = None
+) -> dict:
     if not requests_enabled():
         return {"ok": False, "reason": "disabled"}
     ip_hash = _hash_ip(client_ip)
@@ -224,14 +226,27 @@ async def submit_request(*, media_type, tmdb_id, imdb_id, title, year, poster, c
     if existing:
         if existing.get("status") == "banned":
             return {"ok": False, "reason": "banned"}
+        add_to_set: dict = {"requesters": ip_hash}
+        if user_id is not None:
+            try:
+                add_to_set["requester_user_ids"] = int(user_id)
+            except (TypeError, ValueError):
+                pass
         update = {
-            "$addToSet": {"requesters": ip_hash},
+            "$addToSet": add_to_set,
             "$set": {"last_requested_at": now, "updated_at": now},
         }
         if existing.get("status") in ("denied", "uploaded"):
             update["$set"]["status"] = "pending"
         await _coll().update_one({"_id": existing["_id"]}, update)
         return {"ok": True, "reason": "added"}
+
+    requester_user_ids = []
+    if user_id is not None:
+        try:
+            requester_user_ids = [int(user_id)]
+        except (TypeError, ValueError):
+            requester_user_ids = []
 
     doc = {
         "media_type": media_type,
@@ -242,6 +257,8 @@ async def submit_request(*, media_type, tmdb_id, imdb_id, title, year, poster, c
         "poster": poster or "",
         "status": "pending",
         "requesters": [ip_hash],
+        "requester_user_ids": requester_user_ids,
+        "notified_user_ids": [],
         "created_at": now,
         "updated_at": now,
         "last_requested_at": now,
@@ -256,6 +273,8 @@ def _public_doc(doc: dict) -> dict:
         out["_id"] = str(out["_id"])
     out["request_count"] = len(out.get("requesters") or [])
     out.pop("requesters", None)
+    out.pop("requester_user_ids", None)
+    out.pop("notified_user_ids", None)
     return out
 
 
@@ -298,7 +317,50 @@ async def mark_uploaded_for_media(info: dict) -> None:
         ors.append({"tmdb_id": int(info.get("tmdb_id"))})
     if not ors:
         return
+    query = {"media_type": media_type, "$or": ors, "status": {"$ne": "banned"}}
+    docs = await _coll().find(query).to_list(None)
+    now = datetime.utcnow()
     await _coll().update_many(
-        {"media_type": media_type, "$or": ors, "status": {"$ne": "banned"}},
-        {"$set": {"status": "uploaded", "uploaded_at": datetime.utcnow(), "updated_at": datetime.utcnow()}},
+        query,
+        {"$set": {"status": "uploaded", "uploaded_at": now, "updated_at": now}},
     )
+    if not docs:
+        return
+
+    try:
+        from Backend.pyrofork.bot import StreamBot
+    except Exception as exc:
+        LOGGER.debug("[REQUEST] StreamBot unavailable for DM notifications: %s", exc)
+        return
+
+    title = info.get("title") or "Your requested title"
+    year = info.get("year")
+    label = f"{title} ({year})" if year else title
+    text = f"🎉 <b>Now Available!</b>\nYour requested title <b>{label}</b> has been uploaded and is ready to stream."
+
+    for doc in docs:
+        requester_ids = [int(uid) for uid in (doc.get("requester_user_ids") or []) if uid is not None]
+        already_notified = {int(uid) for uid in (doc.get("notified_user_ids") or []) if uid is not None}
+        pending_ids = []
+        seen = set()
+        for uid in requester_ids:
+            if uid in already_notified or uid in seen:
+                continue
+            seen.add(uid)
+            pending_ids.append(uid)
+        if not pending_ids:
+            continue
+
+        newly_notified = []
+        for uid in pending_ids:
+            try:
+                await StreamBot.send_message(chat_id=uid, text=text)
+                newly_notified.append(uid)
+            except Exception as exc:
+                LOGGER.debug("[REQUEST] Could not DM requester %s: %s", uid, exc)
+
+        if newly_notified and doc.get("_id") is not None:
+            await _coll().update_one(
+                {"_id": doc["_id"]},
+                {"$addToSet": {"notified_user_ids": {"$each": newly_notified}}},
+            )

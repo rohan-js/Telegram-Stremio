@@ -1,3 +1,7 @@
+import hashlib
+import hmac
+import time
+from typing import Optional
 from fastapi import HTTPException
 from datetime import datetime, timezone
 from Backend import db
@@ -36,9 +40,6 @@ def enforce_playback_token(token_data: dict):
     if token_data.get("limit_exceeded"):
         raise HTTPException(status_code=429, detail=f"Streaming limit reached: {token_data.get('limit_exceeded')}")
 
-
-import time
-from typing import Optional
 
 _TOKEN_CACHE: dict[str, tuple[float, dict]] = {}
 _TOKEN_CACHE_TTL = 30.0
@@ -171,3 +172,49 @@ async def verify_token(token: str):
         return token_data
 
     return token_data
+
+
+def sign_stream_url(kind: str, token: str, item_id: str, exp: int, secret: str) -> str:
+    """Compute an HMAC-SHA256 signature for a /dl/ or /sub/ stream URL."""
+    msg = f"{kind}:{token}:{item_id}:{int(exp)}".encode("utf-8")
+    return hmac.new(str(secret or "").encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+
+def verify_stream_signature(
+    kind: str, token: str, item_id: str, exp: int | str, sig: str, secret: str
+) -> bool:
+    """Verify expiry and HMAC-SHA256 signature using constant-time comparison."""
+    try:
+        exp_int = int(exp)
+    except (TypeError, ValueError):
+        return False
+    if exp_int < int(time.time()):
+        return False
+    if not sig or not isinstance(sig, str):
+        return False
+    expected = sign_stream_url(kind, token, item_id, exp_int, secret)
+    return hmac.compare_digest(expected, sig)
+
+
+def verify_stream_signature_if_present(
+    kind: str,
+    token: str,
+    item_id: str,
+    exp: Optional[int | str] = None,
+    sig: Optional[str] = None,
+) -> None:
+    """Verify exp/sig when supplied; reject unsigned URLs only if require_signed_urls is True."""
+    from Backend.helper.settings_manager import SettingsManager
+
+    settings = SettingsManager.current()
+    secret = settings.session_secret or getattr(Telegram, "SESSION_SECRET", "") or ""
+    has_exp = exp is not None and str(exp).strip() != ""
+    has_sig = bool(sig and str(sig).strip())
+    if has_exp and has_sig:
+        if not verify_stream_signature(kind, token, item_id, exp, str(sig), secret):
+            raise HTTPException(status_code=403, detail="Invalid or expired stream signature")
+        return
+    if has_exp or has_sig:
+        raise HTTPException(status_code=403, detail="Incomplete stream signature")
+    if getattr(settings, "require_signed_urls", False):
+        raise HTTPException(status_code=403, detail="Signed URL required")

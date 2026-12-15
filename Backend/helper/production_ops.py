@@ -10,6 +10,7 @@ from typing import Any
 
 from Backend.config import Telegram
 from Backend.helper.beta_access import beta_enabled, invited_user_ids
+from Backend.helper.encrypt import decode_string
 from Backend.helper.host_outbound import get_vps_outbound_summary
 from Backend.helper.nginx_egress import get_nginx_egress_summary
 from Backend.helper.warp_control import get_warp_status
@@ -56,6 +57,108 @@ def _diskinfo(path: str = ".") -> dict:
         return {"total_gb": None, "free_gb": None, "used_percent": None}
 
 
+async def _collect_quality_refs(items: Any, live_refs: set[tuple[int, int]]) -> None:
+    if not isinstance(items, list):
+        return
+    for q in items:
+        if not isinstance(q, dict):
+            continue
+        encoded_id = q.get("id")
+        if encoded_id:
+            try:
+                ref = await decode_string(encoded_id)
+                if isinstance(ref, dict) and ref.get("chat_id") is not None and ref.get("msg_id") is not None:
+                    live_refs.add((int(ref["chat_id"]), int(ref["msg_id"])))
+            except Exception:
+                pass
+        for part in q.get("parts") or []:
+            if isinstance(part, dict) and part.get("chat_id") is not None and part.get("msg_id") is not None:
+                try:
+                    live_refs.add((int(part["chat_id"]), int(part["msg_id"])))
+                except Exception:
+                    pass
+
+
+async def orphan_cleanup(db) -> dict[str, int]:
+    """Prune orphaned tracking[media_indexes] and tracking[subtitles] docs."""
+    dbs = getattr(db, "dbs", None) or {}
+    tracking = dbs.get("tracking")
+    if tracking is None:
+        return {"media_indexes": 0, "subtitles": 0}
+    storage_keys = sorted(k for k in dbs if k.startswith("storage_"))
+    if not storage_keys:
+        return {"media_indexes": 0, "subtitles": 0}
+
+    live_refs: set[tuple[int, int]] = set()
+    live_imdb_ids: set[str] = set()
+
+    for db_key in storage_keys:
+        store = dbs[db_key]
+        try:
+            async for doc in store["movie"].find({}, {"_id": 0, "imdb_id": 1, "telegram": 1}):
+                imdb_id = doc.get("imdb_id")
+                if imdb_id:
+                    live_imdb_ids.add(str(imdb_id))
+                await _collect_quality_refs(doc.get("telegram"), live_refs)
+        except Exception as exc:
+            LOGGER.debug("orphan_cleanup movie scan skipped for %s: %s", db_key, exc)
+
+        try:
+            async for doc in store["tv"].find({}, {"_id": 0, "imdb_id": 1, "seasons.episodes.telegram": 1}):
+                imdb_id = doc.get("imdb_id")
+                if imdb_id:
+                    live_imdb_ids.add(str(imdb_id))
+                for season in doc.get("seasons") or []:
+                    if not isinstance(season, dict):
+                        continue
+                    for ep in season.get("episodes") or []:
+                        if isinstance(ep, dict):
+                            await _collect_quality_refs(ep.get("telegram"), live_refs)
+        except Exception as exc:
+            LOGGER.debug("orphan_cleanup tv scan skipped for %s: %s", db_key, exc)
+
+    deleted_indexes = 0
+    try:
+        orphaned_index_ids: list[Any] = []
+        async for doc in tracking["media_indexes"].find({}, {"_id": 1}):
+            raw_id = doc.get("_id")
+            if raw_id is None:
+                continue
+            parts = str(raw_id).split(":", 1)
+            if len(parts) == 2:
+                try:
+                    key: tuple[int, int] | None = (int(parts[0]), int(parts[1]))
+                except ValueError:
+                    key = None
+            else:
+                key = None
+            if key is None or key not in live_refs:
+                orphaned_index_ids.append(raw_id)
+        for i in range(0, len(orphaned_index_ids), 500):
+            batch = orphaned_index_ids[i:i + 500]
+            res = await tracking["media_indexes"].delete_many({"_id": {"$in": batch}})
+            deleted_indexes += int(getattr(res, "deleted_count", 0) or 0)
+    except Exception as exc:
+        LOGGER.debug("orphan_cleanup media_indexes skipped: %s", exc)
+
+    deleted_subtitles = 0
+    try:
+        orphaned_sub_ids: list[Any] = []
+        async for doc in tracking["subtitles"].find({}, {"_id": 1, "imdb_id": 1}):
+            imdb_id = doc.get("imdb_id")
+            if not imdb_id or str(imdb_id) not in live_imdb_ids:
+                if "_id" in doc:
+                    orphaned_sub_ids.append(doc["_id"])
+        for i in range(0, len(orphaned_sub_ids), 500):
+            batch = orphaned_sub_ids[i:i + 500]
+            res = await tracking["subtitles"].delete_many({"_id": {"$in": batch}})
+            deleted_subtitles += int(getattr(res, "deleted_count", 0) or 0)
+    except Exception as exc:
+        LOGGER.debug("orphan_cleanup subtitles skipped: %s", exc)
+
+    return {"media_indexes": deleted_indexes, "subtitles": deleted_subtitles}
+
+
 async def cleanup_old_diagnostics(db) -> dict:
     now = datetime.utcnow()
     stream_days = max(1, int(getattr(Telegram, "STREAM_LOG_RETENTION_DAYS", 30) or 30))
@@ -82,6 +185,12 @@ async def cleanup_old_diagnostics(db) -> dict:
         deleted["payment_audit"] = result.deleted_count
     except Exception:
         pass
+    try:
+        orphans = await orphan_cleanup(db)
+        deleted["orphan_media_indexes"] = orphans.get("media_indexes", 0)
+        deleted["orphan_subtitles"] = orphans.get("subtitles", 0)
+    except Exception as exc:
+        LOGGER.debug("orphan_cleanup skipped: %s", exc)
     return deleted
 
 
@@ -92,33 +201,58 @@ async def create_tracking_backup(db, *, reason: str = "scheduled") -> dict:
     backup_dir.mkdir(parents=True, exist_ok=True)
     started_at = datetime.utcnow()
     stamp = started_at.strftime("%Y%m%d_%H%M%S")
-    archive_path = backup_dir / f"tracking_{stamp}.jsonl.gz"
-    collection_counts = {}
+    archive_path = backup_dir / f"production_{stamp}.jsonl.gz"
+    collection_counts: dict[str, int] = {}
+    database_counts: dict[str, dict[str, int]] = {}
+    dbs = getattr(db, "dbs", None) or {}
+    db_names = (["tracking"] if "tracking" in dbs else []) + sorted(
+        k for k in dbs if k.startswith("storage_")
+    )
     try:
-        names = await db.dbs["tracking"].list_collection_names()
         with gzip.open(archive_path, "wt", encoding="utf-8") as fh:
-            for name in sorted(names):
-                count = 0
-                async for doc in db.dbs["tracking"][name].find({}):
-                    payload = {"collection": name, "document": doc}
-                    fh.write(json.dumps(payload, default=_json_default, ensure_ascii=False) + "\n")
-                    count += 1
-                collection_counts[name] = count
+            for db_name in db_names:
+                store = dbs[db_name]
+                names = await store.list_collection_names()
+                db_coll_counts: dict[str, int] = {}
+                for name in sorted(names):
+                    count = 0
+                    async for doc in store[name].find({}):
+                        payload = {"database": db_name, "collection": name, "document": doc}
+                        fh.write(json.dumps(payload, default=_json_default, ensure_ascii=False) + "\n")
+                        count += 1
+                    db_coll_counts[name] = count
+                    collection_counts[f"{db_name}.{name}"] = count
+                database_counts[db_name] = db_coll_counts
         finished_at = datetime.utcnow()
+        size_bytes = archive_path.stat().st_size
         status = {
             "ok": True,
             "reason": reason,
             "path": str(archive_path),
             "collections": collection_counts,
+            "databases": database_counts,
             "started_at": started_at,
             "finished_at": finished_at,
-            "size_bytes": archive_path.stat().st_size,
+            "size_bytes": size_bytes,
         }
-        await db.dbs["tracking"]["state"].update_one(
-            {"_id": "production_backup_status"},
-            {"$set": status},
-            upsert=True,
-        )
+        retention = int(getattr(Telegram, "BACKUP_RETENTION_COUNT", 14) or 14)
+        if status["ok"] is True and size_bytes > 0 and retention > 0:
+            archives = sorted(
+                backup_dir.glob("*.jsonl.gz"),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            for old_archive in archives[retention:]:
+                try:
+                    old_archive.unlink()
+                except Exception as exc:
+                    LOGGER.debug("Backup retention unlink skipped for %s: %s", old_archive, exc)
+        if "tracking" in dbs:
+            await dbs["tracking"]["state"].update_one(
+                {"_id": "production_backup_status"},
+                {"$set": status},
+                upsert=True,
+            )
         return status
     except Exception as exc:
         status = {
@@ -129,11 +263,12 @@ async def create_tracking_backup(db, *, reason: str = "scheduled") -> dict:
             "finished_at": datetime.utcnow(),
             "error": str(exc),
         }
-        await db.dbs["tracking"]["state"].update_one(
-            {"_id": "production_backup_status"},
-            {"$set": status},
-            upsert=True,
-        )
+        if "tracking" in dbs:
+            await dbs["tracking"]["state"].update_one(
+                {"_id": "production_backup_status"},
+                {"$set": status},
+                upsert=True,
+            )
         LOGGER.exception("Tracking backup failed")
         return status
 

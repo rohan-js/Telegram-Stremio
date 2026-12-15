@@ -425,6 +425,10 @@ class Telegram:
         BACKUP_INTERVAL_HOURS = max(1, int(getenv("BACKUP_INTERVAL_HOURS", "24") or 24))
     except Exception:
         BACKUP_INTERVAL_HOURS = 24
+    try:
+        BACKUP_RETENTION_COUNT = max(1, int(getenv("BACKUP_RETENTION_COUNT", "14") or 14))
+    except Exception:
+        BACKUP_RETENTION_COUNT = 14
     
     SUBSCRIPTION = getenv("SUBSCRIPTION", "false").lower() == "true"
     SUBSCRIPTION_GROUP_ID = int(getenv("SUBSCRIPTION_GROUP_ID", "0"))

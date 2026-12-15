@@ -578,7 +578,12 @@ class TorrentDownloadManager:
             await self.edit_status_message(StreamBot, job, force=True)
 
             await self._ensure_torrent_added(StreamBot, qbit, job)
-            await self._poll_until_done(StreamBot, qbit, info_hash)
+            await self._poll_until_done(
+                StreamBot,
+                qbit,
+                info_hash,
+                auto_upload=bool(job.get("auto_upload", False)),
+            )
         except Exception as e:
             LOGGER.warning("Torrent download job %s failed: %s", info_hash, e)
             await self._fail_job(StreamBot, qbit, info_hash, str(e)[:200])
@@ -625,7 +630,13 @@ class TorrentDownloadManager:
             raise QBitTorrentError("Torrent file download returned no bytes")
         return data
 
-    async def _poll_until_done(self, client, qbit: QBitTorrentClient, info_hash: str) -> None:
+    async def _poll_until_done(
+        self,
+        client,
+        qbit: QBitTorrentClient,
+        info_hash: str,
+        auto_upload: bool = False,
+    ) -> None:
         from Backend import db
 
         poll_sec = max(5, int(getattr(Telegram, "TORRENT_DOWNLOAD_POLL_SEC", 15) or 15))
@@ -709,6 +720,8 @@ class TorrentDownloadManager:
                 if job:
                     await self.edit_status_message(client, job, force=True)
                     asyncio.create_task(write_nfo_for_job(job))
+                    if auto_upload or bool(job.get("auto_upload", False)):
+                        await self._auto_upload_completed_job(client, qbit, job, files)
                 return
 
             if state in ERROR_STATES:
@@ -724,6 +737,85 @@ class TorrentDownloadManager:
                 return
 
             await asyncio.sleep(poll_sec)
+
+    async def _auto_upload_completed_job(
+        self,
+        client,
+        qbit: QBitTorrentClient,
+        job: dict,
+        files: list[dict],
+    ) -> bool:
+        from Backend import db
+        from Backend.helper.pyro import finalize_media_name
+        from Backend.pyrofork.plugins.reciever import _enqueue_ingest_job
+
+        info_hash = str(job.get("info_hash") or "").lower()
+        auth_channels = list(getattr(Telegram, "AUTH_CHANNEL", []) or [])
+        if not auth_channels:
+            LOGGER.warning("Auto-upload skipped for %s: AUTH_CHANNEL is empty", info_hash)
+            return False
+
+        selected = select_completed_torrent_file(
+            files,
+            job,
+            season_number=job.get("season_number"),
+            episode_number=job.get("episode_number"),
+        )
+        if not selected:
+            videos = [f for f in normalize_qbit_files(files) if f.get("is_video")]
+            selected = videos[0] if videos else None
+        if not selected or not selected.get("rel_path"):
+            LOGGER.warning("Auto-upload skipped for %s: no completed video file found", info_hash)
+            return False
+
+        video_path = safe_download_file_path(download_root_dir(), selected["rel_path"])
+        if not video_path.exists():
+            LOGGER.warning("Auto-upload skipped for %s: missing file %s", info_hash, video_path)
+            return False
+
+        target_chat_id = int(auth_channels[0])
+        title = finalize_media_name(video_path.name)
+        caption = job.get("imdb_id") or title
+        sent = await client.send_document(
+            chat_id=target_chat_id,
+            document=str(video_path),
+            file_name=video_path.name,
+            caption=str(caption),
+        )
+        if not sent or not getattr(sent, "id", None):
+            raise QBitTorrentError(f"Auto-upload to Telegram returned no message for {info_hash}")
+
+        channel = int(str(target_chat_id).replace("-100", ""))
+        file_size = int(video_path.stat().st_size or selected.get("size") or 0)
+        await _enqueue_ingest_job(
+            sent,
+            {
+                "source_type": "telegram",
+                "source_key": f"telegram:{target_chat_id}:{sent.id}",
+                "channel": channel,
+                "chat_id": target_chat_id,
+                "msg_id": int(sent.id),
+                "original_msg_id": int(sent.id),
+                "title": title,
+                "file_name": video_path.name,
+                "display_name": title,
+                "size": get_readable_file_size(file_size),
+                "file_size": file_size,
+                "override_id": job.get("imdb_id") or (str(job.get("tmdb_id")) if job.get("tmdb_id") else None),
+                "message": sent,
+            },
+        )
+        await qbit.delete_torrent(info_hash, delete_files=True)
+        await db.update_torrent_download_job(
+            info_hash,
+            {
+                "auto_uploaded": True,
+                "auto_upload_msg_id": int(sent.id),
+                "updated_at": datetime.utcnow(),
+            },
+        )
+        LOGGER.info("Auto-uploaded torrent %s -> msg %s and cleaned local files", info_hash, sent.id)
+        return True
 
     async def stop_completed_stremio_seeders(self) -> int:
         qbit = QBitTorrentClient()
