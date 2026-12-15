@@ -148,9 +148,11 @@ class StreamMetaEnrichmentTests(unittest.TestCase):
 # ---------------------------------------------------------------------------
 class SessionBuildingTests(unittest.TestCase):
     def test_same_playback_merges_within_bucket(self):
+        t0 = _ts(1.0).replace(minute=10, second=0, microsecond=0)
+        t1 = t0 + timedelta(minutes=6)
         records = [
-            _record(total_bytes=100, logged_at=_ts(1.0)),
-            _record(total_bytes=200, completion=0.9, logged_at=_ts(0.9)),
+            _record(total_bytes=100, logged_at=t0),
+            _record(total_bytes=200, completion=0.9, logged_at=t1),
         ]
         sessions = insights_agg.build_sessions(records)
         self.assertEqual(len(sessions), 1)
