@@ -71,6 +71,25 @@ class TokenMixin:
         )
         return bool(result.matched_count)
 
+    async def get_token_trakt(self, token: str) -> Optional[dict]:
+        doc = await self.dbs["tracking"]["api_tokens"].find_one({"token": token}, {"trakt": 1})
+        trakt = (doc or {}).get("trakt")
+        return dict(trakt) if isinstance(trakt, dict) and trakt else None
+
+    async def set_token_trakt(self, token: str, trakt_data: dict) -> bool:
+        result = await self.dbs["tracking"]["api_tokens"].update_one(
+            {"token": token},
+            {"$set": {"trakt": dict(trakt_data or {})}},
+        )
+        return bool(result.matched_count)
+
+    async def clear_token_trakt(self, token: str) -> bool:
+        result = await self.dbs["tracking"]["api_tokens"].update_one(
+            {"token": token},
+            {"$unset": {"trakt": ""}},
+        )
+        return bool(result.matched_count)
+
     async def get_api_token_by_user(self, user_id: int) -> Optional[dict]:
         doc = await self.dbs["tracking"]["api_tokens"].find_one({"user_id": int(user_id)})
         return convert_objectid_to_str(doc) if doc else None

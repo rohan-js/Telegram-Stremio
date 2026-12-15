@@ -2,6 +2,7 @@ import asyncio
 from datetime import datetime
 from Backend.logger import LOGGER
 from Backend.helper.encrypt import decode_string
+from Backend.helper.production_ops import BACKGROUND_JOB_LOCK
 
 
 def is_liveness_checkable(quality: dict) -> bool:
@@ -45,6 +46,11 @@ class DeadLinkChecker:
         if not multi_clients:
             LOGGER.warning("No bot clients available for Dead Link Checker.")
             return
+
+        async with BACKGROUND_JOB_LOCK:
+            await self._scan_all_media_locked(multi_clients)
+
+    async def _scan_all_media_locked(self, multi_clients):
 
         # Use the primary client to fetch messages
         client = multi_clients.get(0) or next(iter(multi_clients.values()))

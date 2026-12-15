@@ -1,3 +1,4 @@
+import asyncio
 import math
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
@@ -5,6 +6,7 @@ from typing import Any, Dict, List, Optional
 from pymongo import DESCENDING
 
 from Backend.config import Telegram
+from Backend.helper.db.media import _next_episode_quality_from_doc
 from Backend.logger import LOGGER
 
 
@@ -209,6 +211,15 @@ class AnalyticsMixin:
                 await self.dbs["tracking"]["user_activity"].update_one(
                     {"_id": token}, {"$set": upd, "$inc": {"streams": 1}}, upsert=True
                 )
+            if token and completion is not None and completion >= 0.80:
+                try:
+                    from Backend.fastapi.routes.stremio_routes import scrobble_to_trakt_if_linked
+
+                    asyncio.create_task(
+                        scrobble_to_trakt_if_linked(token, record.get("media") or {}, completion)
+                    )
+                except Exception:
+                    pass
         except Exception as e:
             LOGGER.warning(f"Stream analytics log failed: {e}")
 
@@ -570,7 +581,7 @@ class AnalyticsMixin:
     async def get_continue_watching(
         self, token: str, media_type: Optional[str] = None, limit: int = 30
     ) -> List[Dict[str, Any]]:
-        """Return in-progress titles (0.02 <= max_completion < 0.90) for a personal token."""
+        """Return in-progress titles (and Up-Next TV episodes when >= 0.90) for a personal token."""
         tracking = self.dbs.get("tracking")
         if tracking is None or not token:
             return []
@@ -588,6 +599,18 @@ class AnalyticsMixin:
         if db_media_type:
             match_stage["media.media_type"] = db_media_type
 
+        if db_media_type == "movie":
+            completion_match: Dict[str, Any] = {"max_completion": {"$gte": 0.02, "$lt": 0.90}}
+        elif db_media_type == "tv":
+            completion_match = {"max_completion": {"$gte": 0.02}}
+        else:
+            completion_match = {
+                "$or": [
+                    {"max_completion": {"$gte": 0.02, "$lt": 0.90}},
+                    {"_id.media_type": "tv", "max_completion": {"$gte": 0.02}},
+                ]
+            }
+
         pipeline = [
             {"$match": match_stage},
             {"$sort": {"logged_at": -1}},
@@ -600,9 +623,12 @@ class AnalyticsMixin:
                     },
                     "max_completion": {"$max": "$completion"},
                     "last_ts": {"$max": "$logged_at"},
+                    "last_chat_id": {"$first": "$chat_id"},
+                    "last_msg_id": {"$first": "$msg_id"},
+                    "last_completion": {"$first": "$completion"},
                 }
             },
-            {"$match": {"max_completion": {"$gte": 0.02, "$lt": 0.90}}},
+            {"$match": completion_match},
             {"$sort": {"last_ts": -1}},
             {"$limit": limit},
         ]
@@ -624,4 +650,79 @@ class AnalyticsMixin:
             })
         if not refs:
             return []
-        return await self.get_documents(refs)
+
+        docs = await self.get_documents(refs)
+        by_full: Dict[tuple, dict] = {}
+        by_short: Dict[tuple, dict] = {}
+        for doc in docs or []:
+            tmdb_id = doc.get("tmdb_id")
+            db_idx = doc.get("db_index") or 1
+            if doc.get("media_type"):
+                by_full[(tmdb_id, db_idx, doc["media_type"])] = doc
+            by_short[(tmdb_id, db_idx)] = doc
+
+        def _find_season_episode(tv_doc: dict, target_chat: int, target_msg: int) -> tuple:
+            short_chat = int(str(target_chat).replace("-100", ""))
+            for season in tv_doc.get("seasons", []) or []:
+                s_num = season.get("season_number")
+                for ep in season.get("episodes", []) or []:
+                    for q in ep.get("telegram", []) or []:
+                        if q.get("origin_chat_id") == target_chat and q.get("origin_msg_id") == target_msg:
+                            return s_num, ep.get("episode_number")
+                        parts = q.get("parts") or []
+                        if parts:
+                            p0 = parts[0] or {}
+                            try:
+                                if int(p0.get("chat_id", 0)) == short_chat and int(p0.get("msg_id", 0)) == target_msg:
+                                    return s_num, ep.get("episode_number")
+                            except (TypeError, ValueError):
+                                pass
+            return None, None
+
+        results: List[Dict[str, Any]] = []
+        for row in rows:
+            ident = row.get("_id") or {}
+            tmdb_id = ident.get("tmdb_id")
+            if tmdb_id is None:
+                continue
+            db_idx = ident.get("db_index") or 1
+            mt = ident.get("media_type") or "movie"
+            doc = by_full.get((tmdb_id, db_idx, mt)) or by_short.get((tmdb_id, db_idx))
+            if not doc:
+                continue
+
+            comp = row.get("last_completion")
+            if comp is None:
+                comp = row.get("max_completion")
+
+            if mt != "tv":
+                if comp is not None and float(comp) >= 0.90:
+                    continue
+                results.append(doc)
+                continue
+
+            if comp is not None and float(comp) >= 0.90:
+                last_chat = row.get("last_chat_id")
+                last_msg = row.get("last_msg_id")
+                next_pair = None
+                if last_chat is not None and last_msg is not None:
+                    try:
+                        raw_chat = str(last_chat)
+                        full_chat = int(raw_chat if raw_chat.startswith("-100") else f"-100{raw_chat}")
+                        msg_id = int(last_msg)
+                        next_pair = _next_episode_quality_from_doc(doc, full_chat, msg_id)
+                        if next_pair is None and hasattr(self, "find_next_episode_after"):
+                            next_pair = await self.find_next_episode_after(full_chat, msg_id)
+                    except (TypeError, ValueError):
+                        next_pair = None
+                if not next_pair:
+                    continue
+                next_s, next_e = _find_season_episode(doc, next_pair[0], next_pair[1])
+                advanced = dict(doc)
+                advanced["up_next"] = True
+                advanced["next_season"] = next_s
+                advanced["next_episode"] = next_e
+                results.append(advanced)
+            else:
+                results.append(doc)
+        return results

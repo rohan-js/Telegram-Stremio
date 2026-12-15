@@ -1,4 +1,4 @@
-from fastapi import FastAPI, Request, Form, Depends, Query
+from fastapi import FastAPI, Request, Form, Depends, Query, Body
 from fastapi.responses import HTMLResponse, RedirectResponse, Response, JSONResponse, JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
@@ -64,7 +64,8 @@ from Backend.fastapi.routes.api_routes import (
     get_warp_status_api, apply_warp_api,
     get_launch_readiness_api, run_backup_api, admin_takedown_api,
     request_search_api, request_popular_api, request_submit_api,
-    get_requests_api, update_request_api, delete_request_api,
+    get_requests_api, update_request_api, delete_request_api, fulfill_request_api,
+    get_admin_invites_api, create_admin_invite_api, revoke_admin_invite_api,
     get_health_api, get_admin_logs_api, download_admin_logs_api,
     get_insights_overview_api, get_insights_title_api, get_insights_viewer_api,
     get_insights_export_api, get_token_activity_api, get_media_viewers_api,
@@ -658,6 +659,10 @@ async def admin_request_update(request_id: str, payload: dict, _: bool = Depends
 async def admin_request_delete(request_id: str, _: bool = Depends(require_auth)):
     return await delete_request_api(request_id)
 
+@app.post("/api/admin/requests/{request_id}/fulfill")
+async def admin_request_fulfill(request_id: str, payload: Optional[dict] = Body(default=None), _: bool = Depends(require_auth)):
+    return await fulfill_request_api(request_id, payload)
+
 @app.post("/api/admin/takedown")
 async def admin_takedown(payload: dict, _: bool = Depends(require_auth)):
     return await admin_takedown_api(payload)
@@ -755,6 +760,18 @@ async def get_access_tokens(_: bool = Depends(require_auth)):
 async def delete_access_token(token: str, _: bool = Depends(require_auth)):
     from Backend.fastapi.routes.api_routes import revoke_token_api as _revoke_token_api
     return await _revoke_token_api(token)
+
+@app.get("/api/admin/invites")
+async def list_admin_invites(_: bool = Depends(require_auth)):
+    return await get_admin_invites_api()
+
+@app.post("/api/admin/invites")
+async def create_admin_invite(payload: dict, _: bool = Depends(require_auth)):
+    return await create_admin_invite_api(payload)
+
+@app.delete("/api/admin/invites/{code}")
+async def revoke_admin_invite(code: str, _: bool = Depends(require_auth)):
+    return await revoke_admin_invite_api(code)
 
 @app.post("/api/admin/access/users/{user_id}/assign-plan")
 async def assign_access_plan(user_id: int, payload: dict, _: bool = Depends(require_auth)):

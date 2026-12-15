@@ -1,5 +1,6 @@
 from asyncio import get_event_loop, sleep as asleep
 import asyncio
+import gc
 import logging
 from traceback import format_exc
 from pyrogram import idle
@@ -207,6 +208,7 @@ async def start_services():
         loop.create_task(start_telegram_services())
         
         LOGGER.info("Telegram-Stremio Started Successfully!")
+        gc.freeze()
         await idle()
     except Exception:
         LOGGER.error("Error during startup:\n" + format_exc())

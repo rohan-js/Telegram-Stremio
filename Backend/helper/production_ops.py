@@ -16,6 +16,8 @@ from Backend.helper.nginx_egress import get_nginx_egress_summary
 from Backend.helper.warp_control import get_warp_status
 from Backend.logger import LOGGER
 
+BACKGROUND_JOB_LOCK = asyncio.Lock()
+
 
 def _json_default(value: Any):
     try:
@@ -290,8 +292,9 @@ async def start_backup_loop(db) -> None:
     await asyncio.sleep(60)
     while True:
         try:
-            await cleanup_old_diagnostics(db)
-            await create_tracking_backup(db, reason="scheduled")
+            async with BACKGROUND_JOB_LOCK:
+                await cleanup_old_diagnostics(db)
+                await create_tracking_backup(db, reason="scheduled")
         except asyncio.CancelledError:
             break
         except Exception:

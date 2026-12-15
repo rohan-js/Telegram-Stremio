@@ -29,7 +29,8 @@ services:
       - "1.1.1.1"
     volumes:
       - ./config.env:/app/config.env
-      - ./cache:/app/cache
+      - /mnt/stremio-downloads/cache:/app/cache
+      - /mnt/stremio-downloads/backups:/app/backups
       - /mnt/stremio-downloads/torrents/completed:/downloads/completed:ro
       - /var/log/nginx:/host/var/log/nginx:ro
       - /sys/class/net/ens3/statistics/tx_bytes:/host/ens3_tx_bytes:ro

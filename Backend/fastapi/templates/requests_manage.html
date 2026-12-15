@@ -126,6 +126,8 @@ function cardHtml(r) {
     actions += `<button class="rq-btn btn-ban" onclick="setStatus('${r._id}','banned')"><i class="fa-solid fa-ban"></i> Ban</button>`;
   if (r.status !== 'pending')
     actions += `<button class="rq-btn btn-reopen" onclick="setStatus('${r._id}','pending')"><i class="fa-solid fa-rotate-left"></i> Reopen</button>`;
+  if (r.status !== 'uploaded')
+    actions += `<button class="rq-btn btn-up wide" onclick="fulfillRequest('${r._id}')"><i class="fa-solid fa-cloud-arrow-up"></i> Fulfill (Auto-Upload)</button>`;
   actions += `<button class="rq-btn btn-del wide" onclick="removeRequest('${r._id}')"><i class="fa-solid fa-trash"></i> Delete</button>`;
 
   return `<div class="rq-card">
@@ -200,6 +202,22 @@ async function setStatus(id, status) {
     showToast('Marked ' + status + '.', 'success', 'Updated');
   } catch (e) {
     showToast(e.message || 'Update failed', 'error', 'Error');
+  }
+}
+
+async function fulfillRequest(id) {
+  try {
+    const res = await fetch('/api/admin/requests/' + encodeURIComponent(id) + '/fulfill', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || data.message || 'Fulfill failed');
+    showToast(data.message || 'Queued for auto-upload.', 'success', 'Fulfill Queued');
+    loadRequests();
+  } catch (e) {
+    showToast(e.message || 'Fulfill failed', 'error', 'Error');
   }
 }
 

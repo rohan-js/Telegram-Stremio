@@ -471,6 +471,7 @@ class TorrentDownloadManager:
         requester_user_id: Optional[int],
         status_message_chat_id: int,
         status_message_id: int,
+        auto_upload: bool = False,
     ) -> tuple[bool, str, Optional[dict]]:
         from Backend import db
 
@@ -480,15 +481,18 @@ class TorrentDownloadManager:
         existing = await db.get_torrent_download(info_hash)
         if existing and existing.get("status") in {"queued", "downloading", "completed"}:
             source = await db.find_torrent_download_source(info_hash) or {}
+            update_fields = {
+                "requester_user_id": requester_user_id,
+                "status_message_chat_id": status_message_chat_id,
+                "status_message_id": status_message_id,
+                "stremio_link": source.get("stremio_link") or existing.get("stremio_link"),
+                "updated_at": datetime.utcnow(),
+            }
+            if auto_upload:
+                update_fields["auto_upload"] = True
             await db.update_torrent_download_job(
                 info_hash,
-                {
-                    "requester_user_id": requester_user_id,
-                    "status_message_chat_id": status_message_chat_id,
-                    "status_message_id": status_message_id,
-                    "stremio_link": source.get("stremio_link") or existing.get("stremio_link"),
-                    "updated_at": datetime.utcnow(),
-                },
+                update_fields,
             )
             job = await db.get_torrent_download(info_hash) or existing
             await self.start()
@@ -517,6 +521,7 @@ class TorrentDownloadManager:
                 "requester_user_id": requester_user_id,
                 "status_message_chat_id": status_message_chat_id,
                 "status_message_id": status_message_id,
+                "auto_upload": bool(auto_upload),
             }
         )
         job = await db.upsert_torrent_download_job(source)

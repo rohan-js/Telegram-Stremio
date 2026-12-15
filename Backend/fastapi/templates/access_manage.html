@@ -274,6 +274,86 @@
             </div>
         </div>
     </section>
+
+    <!-- Invite Codes Section -->
+    <section class="section-panel p-5">
+        <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 mb-5">
+            <div>
+                <h2 class="text-lg font-semibold section-title">Invite Codes</h2>
+                <p class="text-sm section-muted mt-1">Shareable one-time or multi-use invite links that mint personal tokens.</p>
+            </div>
+            <div class="flex items-center gap-2">
+                <button onclick="loadInvites()" class="glass-btn px-4 py-2 text-sm"><i class="fa-solid fa-rotate-right"></i> Refresh</button>
+                <button onclick="openModal('invite-modal')" class="glass-btn glass-btn-primary px-4 py-2 text-sm"><i class="fa-solid fa-ticket"></i> Create invite</button>
+            </div>
+        </div>
+        <div class="table-shell">
+            <div class="overflow-x-auto">
+                <table class="access-table min-w-[760px] text-sm">
+                    <thead>
+                        <tr>
+                            <th class="px-4 py-3 text-left font-semibold">Code</th>
+                            <th class="px-4 py-3 text-left font-semibold">Label</th>
+                            <th class="px-4 py-3 text-left font-semibold">Uses</th>
+                            <th class="px-4 py-3 text-left font-semibold">Limits</th>
+                            <th class="px-4 py-3 text-left font-semibold">Status / Expires</th>
+                            <th class="px-4 py-3 text-right font-semibold">Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody id="invite-table-body">
+                        <tr><td colspan="6" class="text-center py-8 text-soft">Loading invites…</td></tr>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </section>
+</div>
+
+<!-- Create Invite Modal -->
+<div id="invite-modal" class="fixed inset-0 hidden z-50 modal-backdrop items-center justify-center p-4">
+    <div class="modal-glass">
+        <div class="flex items-start justify-between gap-4 mb-5">
+            <div>
+                <h3 class="text-xl font-semibold section-title">Create Invite Code</h3>
+                <p class="text-sm text-soft mt-1">Generate a shareable /stremio/invite/ link.</p>
+            </div>
+            <button onclick="closeModal('invite-modal')" class="glass-btn rounded-full w-10 h-10 flex items-center justify-center"><i class="fas fa-xmark"></i></button>
+        </div>
+        <div class="space-y-4">
+            <div class="modal-field">
+                <label>Name Prefix</label>
+                <input type="text" id="invite-prefix" value="Invite" placeholder="e.g. Friend" class="glass-input">
+            </div>
+            <div class="grid grid-cols-2 gap-3">
+                <div class="modal-field">
+                    <label>Max Uses</label>
+                    <input type="number" id="invite-max-uses" value="1" min="1" class="glass-input">
+                </div>
+                <div class="modal-field">
+                    <label>Expires In (Days)</label>
+                    <input type="number" id="invite-expires-days" value="7" min="0" class="glass-input">
+                </div>
+            </div>
+            <div class="grid grid-cols-2 gap-3">
+                <div class="modal-field">
+                    <label>Daily Limit (GB)</label>
+                    <input type="number" id="invite-daily" value="0" min="0" step="0.1" class="glass-input">
+                </div>
+                <div class="modal-field">
+                    <label>Monthly Limit (GB)</label>
+                    <input type="number" id="invite-monthly" value="0" min="0" step="0.1" class="glass-input">
+                </div>
+            </div>
+            <label class="flex items-center gap-3 text-sm section-title cursor-pointer">
+                <input type="checkbox" id="invite-exempt" class="w-4 h-4">
+                Subscription exempt (lifetime access)
+            </label>
+        </div>
+        <div class="flex flex-col-reverse sm:flex-row justify-end gap-3 pt-6">
+            <button onclick="closeModal('invite-modal')" class="glass-btn px-4 py-2 text-sm font-semibold">Cancel</button>
+            <button onclick="createInvite()" class="glass-btn glass-btn-primary px-4 py-2 text-sm font-semibold">Create Invite</button>
+        </div>
+    </div>
 </div>
 
 <!-- Create Token Modal -->
@@ -792,14 +872,95 @@
         catch { prompt('Copy this link:', url); }
     }
 
-    ['create-modal', 'limits-modal', 'assign-modal', 'sub-action-modal'].forEach(id => {
+    async function loadInvites() {
+        const tbody = document.getElementById('invite-table-body');
+        if (!tbody) return;
+        try {
+            const resp = await fetch('/api/admin/invites');
+            const data = await resp.json();
+            if (!resp.ok) throw new Error(data.detail || 'Failed to load invites');
+            const invites = data.invites || [];
+            if (!invites.length) {
+                tbody.innerHTML = '<tr><td colspan="6" class="text-center py-8 text-soft">No invite codes yet.</td></tr>';
+                return;
+            }
+            tbody.innerHTML = invites.map(inv => {
+                const code = inv.code || '';
+                const inviteUrl = `${window.location.origin}/stremio/invite/${encodeURIComponent(code)}`;
+                const revoked = !!inv.revoked;
+                const expired = inv.expires_at && new Date(inv.expires_at) <= new Date();
+                const exhausted = (inv.uses || 0) >= (inv.max_uses || 1);
+                let badge = '<span class="status-badge status-active">Active</span>';
+                if (revoked) badge = '<span class="status-badge status-expired">Revoked</span>';
+                else if (expired) badge = '<span class="status-badge status-expired">Expired</span>';
+                else if (exhausted) badge = '<span class="status-badge status-warning">Used up</span>';
+                const dLim = inv.daily_limit_gb ? `${inv.daily_limit_gb} GB/d` : '∞/d';
+                const mLim = inv.monthly_limit_gb ? `${inv.monthly_limit_gb} GB/m` : '∞/m';
+                const expTxt = inv.expires_at ? fmtDate(inv.expires_at) : 'Never';
+                return `<tr class="${revoked || expired ? 'row-expired' : ''}">
+                    <td class="px-4 py-3 font-mono text-xs">${escHtml(code)}</td>
+                    <td class="px-4 py-3">${escHtml(inv.name_prefix || 'Invite')}${inv.subscription_exempt ? ' <span class="status-badge status-lifetime ml-1">Exempt</span>' : ''}</td>
+                    <td class="px-4 py-3">${escHtml(inv.uses || 0)} / ${escHtml(inv.max_uses || 1)}</td>
+                    <td class="px-4 py-3 text-xs text-soft">${escHtml(dLim)} · ${escHtml(mLim)}</td>
+                    <td class="px-4 py-3">${badge}<div class="text-xs text-soft mt-1">${escHtml(expTxt)}</div></td>
+                    <td class="px-4 py-3 text-right whitespace-nowrap space-x-1">
+                        <button onclick="copyLink('${inviteUrl.replace(/'/g, "\\'")}')" class="action-chip"><i class="fa-solid fa-copy"></i> Copy Link</button>
+                        ${!revoked ? `<button onclick="revokeInvite('${escHtml(code)}')" class="action-chip text-danger"><i class="fa-solid fa-ban"></i> Revoke</button>` : ''}
+                    </td>
+                </tr>`;
+            }).join('');
+        } catch (err) {
+            tbody.innerHTML = `<tr><td colspan="6" class="text-center py-8 text-danger">${escHtml(err.message || 'Failed to load invites')}</td></tr>`;
+        }
+    }
+
+    async function createInvite() {
+        const payload = {
+            name_prefix: document.getElementById('invite-prefix').value.trim() || 'Invite',
+            max_uses: parseInt(document.getElementById('invite-max-uses').value, 10) || 1,
+            expires_in_days: parseInt(document.getElementById('invite-expires-days').value, 10) || 0,
+            daily_limit_gb: parseFloat(document.getElementById('invite-daily').value) || null,
+            monthly_limit_gb: parseFloat(document.getElementById('invite-monthly').value) || null,
+            subscription_exempt: document.getElementById('invite-exempt').checked,
+        };
+        try {
+            const resp = await fetch('/api/admin/invites', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload),
+            });
+            const data = await resp.json();
+            if (!resp.ok) throw new Error(data.detail || 'Create failed');
+            closeModal('invite-modal');
+            showToast('Invite code created.', 'success', 'Invite Created');
+            loadInvites();
+        } catch (err) {
+            showToast(err.message || 'Create failed', 'error', 'Error');
+        }
+    }
+
+    async function revokeInvite(code) {
+        if (!confirm(`Revoke invite code ${code}?`)) return;
+        try {
+            const resp = await fetch(`/api/admin/invites/${encodeURIComponent(code)}`, { method: 'DELETE' });
+            const data = await resp.json().catch(() => ({}));
+            if (!resp.ok) throw new Error(data.detail || 'Revoke failed');
+            showToast('Invite code revoked.', 'success', 'Revoked');
+            loadInvites();
+        } catch (err) {
+            showToast(err.message || 'Revoke failed', 'error', 'Error');
+        }
+    }
+
+    ['create-modal', 'limits-modal', 'assign-modal', 'sub-action-modal', 'invite-modal'].forEach(id => {
         document.getElementById(id).addEventListener('click', function (e) { if (e.target === this) closeModal(id); });
     });
     document.addEventListener('keydown', e => {
-        if (e.key === 'Escape') ['create-modal', 'limits-modal', 'assign-modal', 'sub-action-modal'].forEach(closeModal);
+        if (e.key === 'Escape') ['create-modal', 'limits-modal', 'assign-modal', 'sub-action-modal', 'invite-modal'].forEach(closeModal);
     });
 
     loadPlans();
     loadTokens();
+    loadInvites();
 </script>
 {% endblock %}

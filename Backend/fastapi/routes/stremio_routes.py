@@ -1,12 +1,14 @@
 import asyncio
 import re
+import secrets
 import time
 from collections import OrderedDict
+import httpx
 from fastapi import APIRouter, HTTPException, Depends, Request, Response
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from typing import Optional
-from urllib.parse import unquote, quote
+from urllib.parse import unquote, quote, urlencode
 from Backend.config import Telegram
 from Backend import db, __version__
 from Backend.helper.database import META_PROJECTION
@@ -2395,3 +2397,143 @@ async def claim_invite_api(payload: dict):
         "name": token_doc.get("name") or "",
         "manifest_url": f"{BASE_URL}/stremio/{tok}/manifest.json",
     }
+
+
+# ---------------------------------------------------------------------------
+# Optional Trakt OAuth & Scrobble
+# ---------------------------------------------------------------------------
+_TRAKT_OAUTH_STATES: BoundedDict = BoundedDict(256)
+_TRAKT_STATE_TTL_SEC = 600
+
+
+def _trakt_redirect_uri() -> str:
+    configured = (getattr(Telegram, "TRAKT_REDIRECT_URI", "") or "").strip()
+    if configured:
+        return configured
+    base = (BASE_URL or getattr(Telegram, "BASE_URL", "") or "").rstrip("/")
+    return f"{base}/stremio/trakt/callback" if base else "/stremio/trakt/callback"
+
+
+@router.get("/{token}/trakt/auth")
+async def trakt_auth_start(token: str, token_data: dict = Depends(verify_token)):
+    client_id = (getattr(Telegram, "TRAKT_CLIENT_ID", "") or "").strip()
+    if not client_id:
+        raise HTTPException(status_code=503, detail="Trakt OAuth is not configured")
+    state = secrets.token_urlsafe(24)
+    _TRAKT_OAUTH_STATES[state] = (token, time.time())
+    params = urlencode({
+        "response_type": "code",
+        "client_id": client_id,
+        "redirect_uri": _trakt_redirect_uri(),
+        "state": state,
+    })
+    return RedirectResponse(url=f"https://trakt.tv/oauth/authorize?{params}", status_code=302)
+
+
+@router.get("/trakt/callback")
+async def trakt_auth_callback(
+    code: Optional[str] = None,
+    state: Optional[str] = None,
+    error: Optional[str] = None,
+):
+    if error:
+        raise HTTPException(status_code=400, detail=f"Trakt authorization error: {error}")
+    client_id = (getattr(Telegram, "TRAKT_CLIENT_ID", "") or "").strip()
+    client_secret = (getattr(Telegram, "TRAKT_CLIENT_SECRET", "") or "").strip()
+    if not client_id or not client_secret:
+        raise HTTPException(status_code=503, detail="Trakt OAuth is not configured")
+    if not code or not state:
+        raise HTTPException(status_code=400, detail="Missing Trakt authorization code or state")
+
+    entry = _TRAKT_OAUTH_STATES.pop(state, None)
+    if not entry:
+        raise HTTPException(status_code=400, detail="Invalid or expired Trakt OAuth state")
+    token, created_ts = entry
+    if (time.time() - created_ts) > _TRAKT_STATE_TTL_SEC:
+        raise HTTPException(status_code=400, detail="Expired Trakt OAuth state")
+
+    payload = {
+        "code": code,
+        "client_id": client_id,
+        "client_secret": client_secret,
+        "redirect_uri": _trakt_redirect_uri(),
+        "grant_type": "authorization_code",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.post("https://api.trakt.tv/oauth/token", json=payload)
+    except Exception as exc:
+        LOGGER.warning("Trakt OAuth token exchange failed: %s", exc)
+        raise HTTPException(status_code=502, detail="Trakt token exchange failed")
+
+    if resp.status_code != 200:
+        raise HTTPException(status_code=400, detail="Trakt rejected authorization code")
+
+    data = resp.json() or {}
+    if not data.get("access_token"):
+        raise HTTPException(status_code=400, detail="Trakt response missing access_token")
+
+    trakt_record = {
+        "access_token": data.get("access_token"),
+        "refresh_token": data.get("refresh_token"),
+        "token_type": data.get("token_type", "bearer"),
+        "expires_in": data.get("expires_in"),
+        "created_at": data.get("created_at") or int(time.time()),
+        "scope": data.get("scope", "public"),
+        "linked_at": datetime.now(timezone.utc).isoformat(),
+    }
+    await db.set_token_trakt(token, trakt_record)
+    return HTMLResponse(
+        content="<!DOCTYPE html><html><body style='font-family:sans-serif;background:#0f0f13;color:#f4f4f5;display:flex;justify-content:center;align-items:center;min-height:100vh'><div><h2>Trakt Linked</h2><p>Your Trakt account is now connected for automatic scrobbling. You can close this tab.</p></div></body></html>"
+    )
+
+
+async def scrobble_to_trakt_if_linked(token: str, media: dict, completion: float) -> bool:
+    """Scrobble a completed (>= 0.80) movie or episode to Trakt if the token has linked OAuth."""
+    try:
+        if not token or not isinstance(media, dict) or completion is None or float(completion) < 0.80:
+            return False
+        client_id = (getattr(Telegram, "TRAKT_CLIENT_ID", "") or "").strip()
+        if not client_id:
+            return False
+        trakt = await db.get_token_trakt(token)
+        if not trakt or not trakt.get("access_token"):
+            return False
+
+        ids = {}
+        if media.get("imdb_id"):
+            ids["imdb"] = str(media["imdb_id"])
+        if media.get("tmdb_id") is not None:
+            try:
+                ids["tmdb"] = int(media["tmdb_id"])
+            except (TypeError, ValueError):
+                pass
+        if not ids:
+            return False
+
+        progress = round(min(100.0, max(0.0, float(completion) * 100.0)), 2)
+        media_type = str(media.get("media_type") or "").lower()
+        if media_type in {"tv", "series"} and media.get("season") is not None and media.get("episode") is not None:
+            body = {
+                "show": {"ids": ids},
+                "episode": {"season": int(media["season"]), "number": int(media["episode"])},
+                "progress": progress,
+            }
+        else:
+            body = {
+                "movie": {"ids": ids},
+                "progress": progress,
+            }
+
+        headers = {
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {trakt['access_token']}",
+            "trakt-api-version": "2",
+            "trakt-api-key": client_id,
+        }
+        async with httpx.AsyncClient(timeout=8.0) as client:
+            resp = await client.post("https://api.trakt.tv/scrobble/stop", json=body, headers=headers)
+        return resp.status_code in (200, 201)
+    except Exception as exc:
+        LOGGER.debug("Trakt scrobble skipped/failed: %s", exc)
+        return False

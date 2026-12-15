@@ -97,6 +97,94 @@ def subtitle_ext(name: str) -> str:
     return suffix if suffix in SUBTITLE_EXTS else ".srt"
 
 
+def _decode_subtitle_bytes(raw_bytes: bytes) -> str:
+    if not raw_bytes:
+        return ""
+    for enc in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
+        try:
+            return raw_bytes.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw_bytes.decode("latin-1", errors="replace")
+
+
+def _format_vtt_timestamp(raw: str) -> str:
+    m = re.match(r"^\s*(\d{1,2}):(\d{1,2}):(\d{1,2})[.,](\d{1,3})\s*$", raw or "")
+    if not m:
+        return (raw or "").strip().replace(",", ".")
+    hh, mm, ss, frac = m.groups()
+    ms = frac.ljust(3, "0")[:3]
+    return f"{int(hh):02d}:{int(mm):02d}:{int(ss):02d}.{ms}"
+
+
+def normalize_subtitle_to_vtt(raw_bytes: bytes, filename: str = "") -> bytes:
+    """Decode SRT/ASS/SSA/VTT bytes (UTF-8/cp1252/latin-1) and normalize to UTF-8 WebVTT."""
+    text = _decode_subtitle_bytes(raw_bytes).replace("\r\n", "\n").replace("\r", "\n")
+    ext = Path(filename or "").suffix.lower()
+
+    if ext == ".vtt" or text.lstrip().startswith("WEBVTT"):
+        body = text.lstrip()
+        if not body.startswith("WEBVTT"):
+            body = "WEBVTT\n\n" + body
+        return body.encode("utf-8")
+
+    is_ass = ext in {".ass", ".ssa"} or ("[Events]" in text and "Dialogue:" in text)
+    if is_ass:
+        in_events = False
+        has_events_header = "[Events]" in text
+        start_idx, end_idx, text_idx = 1, 2, 9
+        cues: list[str] = []
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("[") and stripped.endswith("]"):
+                in_events = stripped.lower() == "[events]"
+                continue
+            if has_events_header and not in_events:
+                continue
+            if stripped.lower().startswith("format:"):
+                cols = [c.strip().lower() for c in stripped.split(":", 1)[1].split(",")]
+                if "start" in cols:
+                    start_idx = cols.index("start")
+                if "end" in cols:
+                    end_idx = cols.index("end")
+                if "text" in cols:
+                    text_idx = cols.index("text")
+                continue
+            if stripped.lower().startswith("dialogue:"):
+                payload = stripped.split(":", 1)[1].lstrip()
+                parts = payload.split(",", text_idx)
+                if len(parts) <= text_idx:
+                    continue
+                start_ts = _format_vtt_timestamp(parts[start_idx])
+                end_ts = _format_vtt_timestamp(parts[end_idx])
+                cue_text = parts[text_idx]
+                cue_text = re.sub(r"\{[^}]*\}", "", cue_text)
+                cue_text = cue_text.replace("\\N", "\n").replace("\\n", "\n").replace("\\h", " ")
+                cue_text = "\n".join(ln.strip() for ln in cue_text.splitlines()).strip()
+                if cue_text:
+                    cues.append(f"{start_ts} --> {end_ts}\n{cue_text}")
+        vtt = "WEBVTT\n\n" + ("\n\n".join(cues) + "\n" if cues else "")
+        return vtt.encode("utf-8")
+
+    # SRT (or plain text subtitle) -> WebVTT
+    ts_re = re.compile(
+        r"(\d{1,2}:\d{2}:\d{2}[.,]\d{1,3})\s*-->\s*(\d{1,2}:\d{2}:\d{2}[.,]\d{1,3})(.*)"
+    )
+    out_lines: list[str] = []
+    for line in text.splitlines():
+        m = ts_re.match(line.strip())
+        if m:
+            s_ts = _format_vtt_timestamp(m.group(1))
+            e_ts = _format_vtt_timestamp(m.group(2))
+            rest = m.group(3) or ""
+            out_lines.append(f"{s_ts} --> {e_ts}{rest}")
+        else:
+            out_lines.append(line)
+    body = "\n".join(out_lines).lstrip("\n")
+    vtt = f"WEBVTT\n\n{body}\n" if body else "WEBVTT\n\n"
+    return vtt.encode("utf-8")
+
+
 def detect_language(name: str) -> tuple[str, str]:
     tokens = [t for t in re.split(r"[^a-z0-9]+", (name or "").lower()) if t and t not in _SUB_EXT_TOKENS]
     while tokens and tokens[-1] in _IGNORE_TOKENS:

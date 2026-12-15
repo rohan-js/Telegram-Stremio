@@ -787,7 +787,7 @@ async def _prepare_new_media(job: dict) -> None:
         if not file_id:
             return
         LOGGER.info("Ingest prewarm: preparing (%s, %s)", chat_id, msg_id)
-        await prefetch_stream_head(file_id, streamer, chat_id=int(chat_id), message_id=int(msg_id))
+        await prefetch_stream_head(file_id, streamer, chat_id=int(chat_id), message_id=int(msg_id), warm_spill=True)
         try:
             await prefetch_file_tail(file_id, streamer, chat_id=int(chat_id), message_id=int(msg_id))
         except Exception as e:

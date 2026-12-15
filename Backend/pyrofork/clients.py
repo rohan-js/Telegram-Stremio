@@ -1,11 +1,15 @@
 from asyncio import gather, create_task
 from urllib.parse import urlparse, unquote
 import re
+from typing import Dict, Optional
 from pyrogram import Client
 from Backend.logger import LOGGER
 from Backend.config import Telegram
 from Backend.pyrofork.bot import multi_clients, work_loads, StreamBot, client_dc_map
 from os import environ
+
+# Egress lane per client_index: "direct", "warp", or "relay"
+client_egress_lanes: Dict[int, str] = {}
 
 class TokenParser:
     @staticmethod
@@ -53,14 +57,33 @@ def client_proxy_for(env_key: str):
     """Per-client proxy override from MULTI_TOKEN<n>_PROXY (None = default)."""
     return parse_proxy_url(environ.get(f"{env_key}_PROXY", ""))
 
+
+def _classify_egress_lane(proxy_override: Optional[dict], global_proxy: Optional[dict]) -> str:
+    """Classify a client's egress lane as 'relay', 'warp', or 'direct'."""
+    if proxy_override:
+        host = str(proxy_override.get("hostname") or "").strip().lower()
+        if host == "172.18.0.1" or "relay" in host:
+            return "relay"
+        if host == "warp_proxy" or "warp" in host:
+            return "warp"
+        return "direct"
+    if global_proxy:
+        return "warp"
+    return "direct"
+
+
 async def start_client(client_id, token_info):
     try:
+        global_proxy = Telegram.telegram_proxy()
         if isinstance(token_info, dict):
             token = token_info["token"]
-            proxy = client_proxy_for(token_info.get("key", "")) or Telegram.telegram_proxy()
+            proxy_override = client_proxy_for(token_info.get("key", ""))
+            proxy = proxy_override or global_proxy
+            lane = _classify_egress_lane(proxy_override, global_proxy)
         else:
             token = token_info
-            proxy = Telegram.telegram_proxy()
+            proxy = global_proxy
+            lane = "warp" if global_proxy else "direct"
         LOGGER.info(f"Starting - Bot Client {client_id}")
         client = await Client(
             name=str(client_id),
@@ -82,6 +105,7 @@ async def start_client(client_id, token_info):
             client_dc_map[client_id] = None
         
         work_loads[client_id] = 0
+        client_egress_lanes[client_id] = lane
         return client_id, client
     except Exception as e:
         LOGGER.error(f"Failed to start Client - {client_id} Error: {e}", exc_info=True)
@@ -89,6 +113,10 @@ async def start_client(client_id, token_info):
 
 async def initialize_clients():
     multi_clients[0], work_loads[0] = StreamBot, 0
+    try:
+        client_egress_lanes[0] = "warp" if Telegram.telegram_proxy() else "direct"
+    except Exception:
+        client_egress_lanes[0] = "direct"
     
     try:
         main_dc = await StreamBot.storage.dc_id()

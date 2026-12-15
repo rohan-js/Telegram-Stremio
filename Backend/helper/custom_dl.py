@@ -1,7 +1,11 @@
 import asyncio
+import base64
+import json
+import os
 import time
 import secrets
 from hashlib import sha256
+from pathlib import Path
 from collections import deque, OrderedDict
 from typing import Any, Callable, Dict, List, Union, Optional, Tuple
 import traceback
@@ -27,8 +31,9 @@ from Backend.pyrofork.bot import (
     client_last_errors,
 )
 from Backend.config import Telegram
-from Backend.helper import spill_cache
+from Backend.helper import spill_cache, disk_cache
 from Backend.helper import pyrogram_patches
+from Backend.pyrofork.clients import client_egress_lanes
 
 ACTIVE_STREAMS: Dict[str, Dict] = {}
 RECENT_STREAMS = deque(maxlen=20)
@@ -82,6 +87,157 @@ client_dc_ttfb_sec: Dict[Tuple[int, int], float] = {}
 # Last time a (client, DC) pair produced a successful fetch/probe. Lets the
 # smart-routing trust window skip a live probe on repeat opens.
 client_dc_last_seen: Dict[Tuple[int, int], float] = {}
+
+# In-flight single-flight chunk coalescing: (chat_id, msg_id, aligned_offset) -> Future
+_in_flight_chunks: Dict[Tuple[int, int, int], asyncio.Future] = {}
+
+# Persisted file_reference + access_hash store (bounded LRU, atomic debounced write)
+_FILE_REF_MAX_ENTRIES = 2000
+_FILE_REF_FLUSH_INTERVAL_SEC = 5.0
+_file_ref_store: OrderedDict[str, dict] = OrderedDict()
+_file_ref_loaded_path: Optional[str] = None
+_file_ref_dirty: bool = False
+_file_ref_last_flush_ts: float = 0.0
+_file_ref_flush_handle: Optional[asyncio.TimerHandle] = None
+
+
+def _file_refs_path() -> Path:
+    return disk_cache.cache_root_dir() / "file_refs.json"
+
+
+def _ensure_file_refs_loaded() -> None:
+    global _file_ref_loaded_path
+    path = _file_refs_path()
+    path_str = str(path)
+    if _file_ref_loaded_path == path_str:
+        return
+    _file_ref_store.clear()
+    _file_ref_loaded_path = path_str
+    try:
+        if path.exists():
+            raw_data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw_data, dict):
+                for k, v in raw_data.items():
+                    if isinstance(v, dict):
+                        _file_ref_store[str(k)] = v
+                while len(_file_ref_store) > _FILE_REF_MAX_ENTRIES:
+                    _file_ref_store.popitem(last=False)
+    except Exception as exc:
+        LOGGER.debug("Failed to load file_refs.json: %s", exc)
+
+
+def _flush_file_refs_now() -> None:
+    global _file_ref_dirty, _file_ref_last_flush_ts, _file_ref_flush_handle
+    _file_ref_flush_handle = None
+    if not _file_ref_dirty:
+        return
+    path = _file_refs_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = path.with_suffix(".json.tmp")
+        payload = json.dumps(dict(_file_ref_store), separators=(",", ":"))
+        tmp_path.write_text(payload, encoding="utf-8")
+        os.replace(tmp_path, path)
+        _file_ref_dirty = False
+        _file_ref_last_flush_ts = time.monotonic()
+    except Exception as exc:
+        LOGGER.debug("Failed to flush file_refs.json: %s", exc)
+
+
+def _schedule_file_refs_flush(force: bool = False) -> None:
+    global _file_ref_dirty, _file_ref_flush_handle
+    _file_ref_dirty = True
+    now = time.monotonic()
+    if force or (now - _file_ref_last_flush_ts) >= _FILE_REF_FLUSH_INTERVAL_SEC:
+        _flush_file_refs_now()
+        return
+    if _file_ref_flush_handle is None:
+        try:
+            loop = asyncio.get_running_loop()
+            delay = max(0.1, _FILE_REF_FLUSH_INTERVAL_SEC - (now - _file_ref_last_flush_ts))
+            _file_ref_flush_handle = loop.call_later(delay, _flush_file_refs_now)
+        except RuntimeError:
+            _flush_file_refs_now()
+
+
+def _file_ref_key(client_idx: int, chat_id: int, msg_id: int) -> str:
+    return f"{int(client_idx)}:{int(chat_id)}:{int(msg_id)}"
+
+
+def _load_persisted_file_ref(client_idx: int, chat_id: int, msg_id: int) -> Optional[FileId]:
+    _ensure_file_refs_loaded()
+    key = _file_ref_key(client_idx, chat_id, msg_id)
+    entry = _file_ref_store.get(key)
+    if not entry:
+        return None
+    try:
+        media_id = entry.get("media_id")
+        access_hash = entry.get("access_hash")
+        dc_id = entry.get("dc_id")
+        ref_b64 = entry.get("file_reference_b64")
+        if media_id is None or access_hash is None or not dc_id or ref_b64 is None:
+            return None
+        file_type_val = int(entry.get("file_type", FileType.DOCUMENT.value))
+        fid = FileId(
+            file_type=FileType(file_type_val),
+            dc_id=int(dc_id),
+            media_id=int(media_id),
+            access_hash=int(access_hash),
+            file_reference=base64.b64decode(ref_b64),
+            thumbnail_size=str(entry.get("thumbnail_size") or ""),
+        )
+        setattr(fid, "file_name", entry.get("file_name") or "")
+        setattr(fid, "file_size", int(entry.get("file_size") or 0))
+        setattr(fid, "mime_type", entry.get("mime_type") or "")
+        setattr(fid, "unique_id", entry.get("unique_id") or "")
+        _file_ref_store.move_to_end(key)
+        return fid
+    except Exception:
+        _file_ref_store.pop(key, None)
+        return None
+
+
+def _save_persisted_file_ref(client_idx: int, chat_id: int, msg_id: int, file_id: FileId) -> None:
+    try:
+        media_id = getattr(file_id, "media_id", None)
+        access_hash = getattr(file_id, "access_hash", None)
+        dc_id = getattr(file_id, "dc_id", None)
+        file_type = getattr(file_id, "file_type", None)
+        if media_id is None or access_hash is None or not dc_id or file_type is None:
+            return
+        if file_type == FileType.CHAT_PHOTO:
+            return
+        _ensure_file_refs_loaded()
+        key = _file_ref_key(client_idx, chat_id, msg_id)
+        ft_val = int(file_type.value) if hasattr(file_type, "value") else int(file_type)
+        ref_bytes = bytes(getattr(file_id, "file_reference", b"") or b"")
+        _file_ref_store[key] = {
+            "media_id": int(media_id),
+            "access_hash": int(access_hash),
+            "file_reference_b64": base64.b64encode(ref_bytes).decode("ascii"),
+            "dc_id": int(dc_id),
+            "file_size": int(getattr(file_id, "file_size", 0) or 0),
+            "mime_type": str(getattr(file_id, "mime_type", "") or ""),
+            "file_type": ft_val,
+            "file_name": str(getattr(file_id, "file_name", "") or ""),
+            "unique_id": str(getattr(file_id, "unique_id", "") or ""),
+            "thumbnail_size": str(getattr(file_id, "thumbnail_size", "") or ""),
+            "ts": time.time(),
+        }
+        _file_ref_store.move_to_end(key)
+        while len(_file_ref_store) > _FILE_REF_MAX_ENTRIES:
+            _file_ref_store.popitem(last=False)
+        _schedule_file_refs_flush()
+    except Exception as exc:
+        LOGGER.debug("Failed to persist file_ref for (%s, %s, %s): %s", client_idx, chat_id, msg_id, exc)
+
+
+def _invalidate_persisted_file_ref(client_idx: int, chat_id: int, msg_id: int) -> None:
+    _ensure_file_refs_loaded()
+    key = _file_ref_key(client_idx, chat_id, msg_id)
+    if key in _file_ref_store:
+        _file_ref_store.pop(key, None)
+        _schedule_file_refs_flush()
 
 _client_semaphores: Dict[int, asyncio.Semaphore] = {}
 _global_chunk_semaphore: Optional[asyncio.Semaphore] = None
@@ -341,6 +497,148 @@ def update_client_dc_metrics(
                 client_dc_ttfb_sec[key] = _ema(float(client_dc_ttfb_sec.get(key, 0.0) or 0.0), ttfb_sec)
     except Exception:
         pass
+
+
+_EGRESS_LANES = ("direct", "warp", "relay")
+_egress_lane_stats: Dict[str, Dict[str, Any]] = {
+    lane: {"chunks": 0, "bytes": 0, "avg_mibps": 0.0, "ttfb_sec": 0.0}
+    for lane in _EGRESS_LANES
+}
+_last_recovery_probe_ts: Dict[Tuple[int, int], float] = {}
+_RECOVERY_PROBE_MIN_INTERVAL_SEC = 30.0
+
+
+def _get_client_egress_lane(client_index: int) -> str:
+    lane = str(client_egress_lanes.get(int(client_index), "direct") or "direct").strip().lower()
+    return lane if lane in _EGRESS_LANES else "direct"
+
+
+def record_egress_lane_chunk(
+    client_index: int,
+    byte_count: int,
+    mbps: float = 0.0,
+    ttfb_sec: Optional[float] = None,
+) -> None:
+    """Record chunk transfer telemetry for the client's egress lane."""
+    try:
+        lane = _get_client_egress_lane(client_index)
+        bucket = _egress_lane_stats[lane]
+        bucket["chunks"] = int(bucket["chunks"]) + 1
+        bucket["bytes"] = int(bucket["bytes"]) + max(0, int(byte_count or 0))
+        if mbps and float(mbps) > 0:
+            bucket["avg_mibps"] = _ema(float(bucket["avg_mibps"] or 0.0), float(mbps))
+        if ttfb_sec is not None and float(ttfb_sec) > 0:
+            bucket["ttfb_sec"] = _ema(float(bucket["ttfb_sec"] or 0.0), float(ttfb_sec))
+    except Exception:
+        pass
+
+
+def get_egress_lane_summary(now: Optional[float] = None) -> Dict[str, Dict[str, Any]]:
+    """Return per-egress-lane telemetry across direct, warp, and relay lanes."""
+    now = time.time() if now is None else now
+    client_counts = {lane: 0 for lane in _EGRESS_LANES}
+    cooldown_counts = {lane: 0 for lane in _EGRESS_LANES}
+    active_ids = set(multi_clients.keys()) if multi_clients else set(client_egress_lanes.keys())
+    for idx in active_ids:
+        lane = _get_client_egress_lane(idx)
+        client_counts[lane] += 1
+        cooled = _cooldown_until(client_cooldowns.get(int(idx))) > now or any(
+            _cooldown_until(until) > now
+            for (c_idx, _dc), until in client_dc_cooldowns.items()
+            if c_idx == int(idx)
+        )
+        if cooled:
+            cooldown_counts[lane] += 1
+
+    return {
+        lane: {
+            "clients": client_counts[lane],
+            "chunks": int(_egress_lane_stats[lane]["chunks"]),
+            "bytes": int(_egress_lane_stats[lane]["bytes"]),
+            "avg_mibps": round(float(_egress_lane_stats[lane]["avg_mibps"]), 3),
+            "ttfb_sec": round(float(_egress_lane_stats[lane]["ttfb_sec"]), 3),
+            "cooldowns": cooldown_counts[lane],
+        }
+        for lane in _EGRESS_LANES
+    }
+
+
+async def probe_cooled_client_if_expired(
+    client_index: int,
+    target_dc: int = 0,
+    *,
+    file_id: Optional[FileId] = None,
+    chat_id: Optional[int] = None,
+    message_id: Optional[int] = None,
+) -> bool:
+    """Throttled 32 KB soft recovery probe when a client's cooldown expires."""
+    try:
+        client_index = int(client_index)
+        target_dc = int(target_dc or 0)
+        now = time.time()
+
+        global_until = _cooldown_until(client_cooldowns.get(client_index))
+        dc_until = _cooldown_until(client_dc_cooldowns.get((client_index, target_dc))) if target_dc else 0.0
+        if global_until > now or dc_until > now:
+            return False
+        if global_until <= 0.0 and dc_until <= 0.0:
+            return False
+
+        probe_key = (client_index, target_dc)
+        last_probe = _last_recovery_probe_ts.get(probe_key, 0.0)
+        if (now - last_probe) < _RECOVERY_PROBE_MIN_INTERVAL_SEC:
+            return False
+
+        streamer = ByteStreamer._instances.get(client_index)
+        if streamer is None:
+            client = multi_clients.get(client_index)
+            if client is None:
+                return False
+            streamer = ByteStreamer(client, client_index)
+
+        fid = file_id
+        if fid is None and chat_id is not None and message_id is not None:
+            fid = await streamer.get_file_properties(chat_id=int(chat_id), message_id=int(message_id))
+        if fid is None:
+            return False
+
+        _last_recovery_probe_ts[probe_key] = now
+        media_session = await streamer._get_media_session(fid)
+        location = await streamer._get_location(fid)
+        timeout = float(getattr(Telegram, "SMART_ROUTING_PROBE_TIMEOUT_SEC", 5.0) or 5.0)
+        started = time.perf_counter()
+        data = await asyncio.wait_for(
+            streamer._fetch_file_bytes(
+                media_session=media_session,
+                location=location,
+                offset=0,
+                limit=32 * 1024,
+            ),
+            timeout=timeout,
+        )
+        elapsed = max(time.perf_counter() - started, 1e-6)
+        if data:
+            if 0.0 < global_until <= now:
+                client_cooldowns.pop(client_index, None)
+            if target_dc and 0.0 < dc_until <= now:
+                client_dc_cooldowns.pop((client_index, target_dc), None)
+            client_failures[client_index] = 0
+            dc_for_metric = target_dc or int(getattr(fid, "dc_id", 0) or 0)
+            mbps = (len(data) / (1024 * 1024)) / elapsed
+            update_client_dc_metrics(client_index, dc_for_metric, mbps, elapsed)
+            record_egress_lane_chunk(client_index, len(data), mbps, elapsed)
+            LOGGER.info(
+                "Soft recovery probe succeeded: client=%s dc=%s bytes=%s ttfb=%.3fs",
+                client_index,
+                dc_for_metric,
+                len(data),
+                elapsed,
+            )
+            return True
+        return False
+    except Exception as exc:
+        LOGGER.debug("Soft recovery probe failed client=%s dc=%s: %s", client_index, target_dc, exc)
+        return False
 
 
 def _cooldown_until(value) -> float:
@@ -639,13 +937,20 @@ class ByteStreamer:
                 LOGGER.debug("Could not pre-warm client %s DC %s: %s", self.client_index, dc, e)
 
     async def get_file_properties(self, chat_id: int, message_id: int) -> FileId:
-        cache_key = (int(chat_id), int(message_id))
+        c_id = int(chat_id)
+        m_id = int(message_id)
+        cache_key = (c_id, m_id)
         if cache_key not in self._file_id_cache:
-            file_id = await get_file_ids(self.client, int(chat_id), int(message_id))
+            persisted = _load_persisted_file_ref(self.client_index, c_id, m_id)
+            if persisted is not None:
+                self._file_id_cache[cache_key] = persisted
+                return persisted
+            file_id = await get_file_ids(self.client, c_id, m_id)
             if not file_id:
                 LOGGER.warning("Message %s not found", message_id)
                 raise FIleNotFound
             self._file_id_cache[cache_key] = file_id
+            _save_persisted_file_ref(self.client_index, c_id, m_id, file_id)
         return self._file_id_cache[cache_key]
 
     async def _send_upload_get_file(
@@ -688,6 +993,69 @@ class ByteStreamer:
                 )
 
     async def _fetch_file_bytes(
+        self,
+        media_session: Session,
+        location: Union[
+            raw.types.InputPhotoFileLocation,
+            raw.types.InputDocumentFileLocation,
+            raw.types.InputPeerPhotoFileLocation,
+        ],
+        offset: int,
+        limit: int,
+        route_event: Optional[Callable[[dict], None]] = None,
+        stream_stats: Optional[dict] = None,
+        chat_id: Optional[int] = None,
+        message_id: Optional[int] = None,
+    ) -> Optional[bytes]:
+        if chat_id is not None and message_id is not None:
+            coal_key = (int(chat_id), int(message_id), int(offset))
+            existing_fut = _in_flight_chunks.get(coal_key)
+            if existing_fut is not None and not existing_fut.done():
+                existing_limit = int(getattr(existing_fut, "_chunk_limit", limit) or limit)
+                if existing_limit >= limit:
+                    try:
+                        res = await asyncio.shield(existing_fut)
+                        return res[:limit] if res is not None and len(res) > limit else res
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        pass
+
+            loop = asyncio.get_running_loop()
+            fut = loop.create_future()
+            setattr(fut, "_chunk_limit", int(limit))
+            fut.add_done_callback(lambda f: f.exception() if f.done() and not f.cancelled() else None)
+            _in_flight_chunks[coal_key] = fut
+            try:
+                data = await self._fetch_file_bytes_uncached(
+                    media_session=media_session,
+                    location=location,
+                    offset=offset,
+                    limit=limit,
+                    route_event=route_event,
+                    stream_stats=stream_stats,
+                )
+                if not fut.done():
+                    fut.set_result(data)
+                return data
+            except BaseException as exc:
+                if not fut.done():
+                    fut.set_exception(exc)
+                raise
+            finally:
+                if _in_flight_chunks.get(coal_key) is fut:
+                    _in_flight_chunks.pop(coal_key, None)
+
+        return await self._fetch_file_bytes_uncached(
+            media_session=media_session,
+            location=location,
+            offset=offset,
+            limit=limit,
+            route_event=route_event,
+            stream_stats=stream_stats,
+        )
+
+    async def _fetch_file_bytes_uncached(
         self,
         media_session: Session,
         location: Union[
@@ -1079,6 +1447,24 @@ class ByteStreamer:
             raise
         target_dc = int(getattr(file_id, "dc_id", 0) or 0)
 
+        # Non-blocking soft recovery probes for any clients whose cooldown has expired.
+        for cand_idx in list(multi_clients.keys()):
+            if not is_client_cooled_down(cand_idx, target_dc):
+                had_expired = (
+                    0.0 < _cooldown_until(client_cooldowns.get(cand_idx)) <= now
+                    or (target_dc and 0.0 < _cooldown_until(client_dc_cooldowns.get((cand_idx, target_dc))) <= now)
+                )
+                if had_expired:
+                    asyncio.create_task(
+                        probe_cooled_client_if_expired(
+                            cand_idx,
+                            target_dc,
+                            file_id=file_id,
+                            chat_id=chat_id,
+                            message_id=message_id,
+                        )
+                    )
+
         session_pool = [(client_index, media_session, [location], self)]
         if extra_clients:
             for ec_idx, ec_streamer, ec_file_id in extra_clients:
@@ -1097,6 +1483,7 @@ class ByteStreamer:
             try:
                 ec_idx, ec_session, ec_loc_box, ec_streamer = session_pool[slot_idx]
                 ec_streamer._file_id_cache.pop((int(chat_id), int(message_id)), None)
+                _invalidate_persisted_file_ref(ec_idx, int(chat_id), int(message_id))
                 fresh_id = await ec_streamer.get_file_properties(chat_id=int(chat_id), message_id=int(message_id))
                 ec_loc_box[0] = await ec_streamer._get_location(fresh_id)
                 LOGGER.debug("Stream %s: refreshed location for client %s", stream_id, ec_idx)
@@ -1116,6 +1503,42 @@ class ByteStreamer:
                 pass
 
         async def fetch_chunk_with_retries(seq_idx: int, off: int) -> Tuple[int, Optional[bytes], Optional[str]]:
+            if chat_id is None or message_id is None:
+                return await _fetch_chunk_with_retries_inner(seq_idx, off)
+
+            coal_key = (int(chat_id), int(message_id), int(off))
+            existing_fut = _in_flight_chunks.get(coal_key)
+            if existing_fut is not None and not existing_fut.done():
+                existing_limit = int(getattr(existing_fut, "_chunk_limit", chunk_size) or chunk_size)
+                if existing_limit >= chunk_size:
+                    try:
+                        res = await asyncio.shield(existing_fut)
+                        if res is not None:
+                            return seq_idx, (res[:chunk_size] if len(res) > chunk_size else res), None
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        pass
+
+            loop = asyncio.get_running_loop()
+            fut = loop.create_future()
+            setattr(fut, "_chunk_limit", int(chunk_size))
+            fut.add_done_callback(lambda f: f.exception() if f.done() and not f.cancelled() else None)
+            _in_flight_chunks[coal_key] = fut
+            try:
+                out_seq, chunk_bytes, reason = await _fetch_chunk_with_retries_inner(seq_idx, off)
+                if not fut.done():
+                    fut.set_result(chunk_bytes)
+                return out_seq, chunk_bytes, reason
+            except BaseException as exc:
+                if not fut.done():
+                    fut.set_exception(exc)
+                raise
+            finally:
+                if _in_flight_chunks.get(coal_key) is fut:
+                    _in_flight_chunks.pop(coal_key, None)
+
+        async def _fetch_chunk_with_retries_inner(seq_idx: int, off: int) -> Tuple[int, Optional[bytes], Optional[str]]:
             """Fetch one chunk with timeout, exponential back-off, and bot fallback.
 
             Retry schedule (max 3 tries):
@@ -1339,6 +1762,7 @@ class ByteStreamer:
                     if chunk_bytes:
                         mbps = (len(chunk_bytes) / (1024 * 1024)) / elapsed
                         update_client_dc_metrics(actual_client_idx, target_dc, mbps, elapsed)
+                        record_egress_lane_chunk(actual_client_idx, len(chunk_bytes), mbps, elapsed)
 
                     # A hedge win means the chunk's assigned client lagged, so
                     # degrade THAT client. Chunks served by non-primary pool
@@ -1979,12 +2403,14 @@ class ByteStreamer:
             if limit >= 128 * 1024:
                 # Full-size probes are representative; keep the speed EMA.
                 update_client_dc_metrics(self.client_index, target_dc, mbps, elapsed)
+                record_egress_lane_chunk(self.client_index, size, mbps, elapsed)
             else:
                 # Tiny TTFB probes: record latency only, don't pollute the
                 # speed averages with slow-start noise.
                 try:
                     key = (self.client_index, target_dc)
                     client_dc_ttfb_sec[key] = _ema(float(client_dc_ttfb_sec.get(key, 0.0) or 0.0), elapsed)
+                    record_egress_lane_chunk(self.client_index, size, 0.0, elapsed)
                 except Exception:
                     pass
             return result
@@ -2380,6 +2806,49 @@ async def prefetch_file_tail(
 
 
 _in_flight_head_fetches: Dict[Tuple[int, int], asyncio.Task] = {}
+_in_flight_warm_spills: Dict[Tuple[int, int], asyncio.Task] = {}
+
+
+async def _warm_spill_tail_chunks(
+    c_id: int,
+    m_id: int,
+    unique_id: str,
+    file_size: int,
+    start_offset: int,
+    target_bytes: int,
+    fetch_streamer: "ByteStreamer",
+    fetch_session: Any,
+    fetch_location: Any,
+) -> None:
+    try:
+        off = int(start_offset)
+        end = min(int(file_size), int(target_bytes))
+        while off < end:
+            if not spill_cache.spill_enabled():
+                break
+            rem = end - off
+            if off % (512 * 1024) != 0 or rem < 512 * 1024:
+                limit = 256 * 1024
+            else:
+                limit = 512 * 1024
+            if not await spill_cache.has_spilled_range(c_id, m_id, unique_id, off, min(limit, rem)):
+                chunk = await fetch_streamer._fetch_file_bytes(
+                    media_session=fetch_session,
+                    location=fetch_location,
+                    offset=off,
+                    limit=limit,
+                )
+                if not chunk:
+                    break
+                spill_cache.enqueue_spill(c_id, m_id, unique_id, off, chunk)
+                off += len(chunk)
+            else:
+                off += limit
+            await asyncio.sleep(0)
+    except Exception as exc:
+        LOGGER.debug("Warm-head spill background error (%s, %s): %s", c_id, m_id, exc)
+    finally:
+        _in_flight_warm_spills.pop((int(c_id), int(m_id)), None)
 
 
 async def _do_prefetch_stream_head(
@@ -2389,6 +2858,7 @@ async def _do_prefetch_stream_head(
     size_kb: Optional[int] = None,
     chat_id: Optional[int] = None,
     message_id: Optional[int] = None,
+    warm_spill: bool = False,
 ) -> None:
     try:
         if not bool(getattr(Telegram, "STREAM_PICKER_PREBUFFER_ENABLED", True)):
@@ -2402,33 +2872,61 @@ async def _do_prefetch_stream_head(
         head_size_kb = size_kb or max(64, int(getattr(Telegram, "STREAM_PICKER_PREBUFFER_SIZE_KB", 256) or 256))
         head_bytes_count = min(file_size, head_size_kb * 1024)
 
-        existing = await HEAD_CACHE.get_head(c_id, m_id, 0, head_bytes_count)
-        if existing and len(existing) == head_bytes_count:
-            return
-
         fetch_session = None
         fetch_location = None
         fetch_streamer = streamer
 
-        if session_pool and len(session_pool) > 0:
-            _, fetch_session, loc_box, fetch_streamer = session_pool[0]
-            fetch_location = loc_box[0]
-        else:
-            fetch_session = await streamer._get_media_session(file_id)
-            fetch_location = await streamer._get_location(file_id)
+        async def _ensure_fetch_handles():
+            nonlocal fetch_session, fetch_location, fetch_streamer
+            if fetch_session is not None and fetch_location is not None:
+                return
+            if session_pool and len(session_pool) > 0:
+                _, fetch_session, loc_box, fetch_streamer = session_pool[0]
+                fetch_location = loc_box[0]
+            else:
+                fetch_session = await streamer._get_media_session(file_id)
+                fetch_location = await streamer._get_location(file_id)
 
-        head_data = await fetch_streamer._fetch_file_bytes(
-            media_session=fetch_session,
-            location=fetch_location,
-            offset=0,
-            limit=head_bytes_count,
-        )
-        if head_data:
-            await HEAD_CACHE.put_head(c_id, m_id, head_data)
-            LOGGER.info(
-                "HeadCache: pre-buffered %d bytes for (%s, %s)",
-                len(head_data), c_id, m_id,
+        head_data = await HEAD_CACHE.get_head(c_id, m_id, 0, head_bytes_count)
+        if not head_data or len(head_data) < head_bytes_count:
+            await _ensure_fetch_handles()
+            head_data = await fetch_streamer._fetch_file_bytes(
+                media_session=fetch_session,
+                location=fetch_location,
+                offset=0,
+                limit=head_bytes_count,
             )
+            if head_data:
+                await HEAD_CACHE.put_head(c_id, m_id, head_data)
+                LOGGER.info(
+                    "HeadCache: pre-buffered %d bytes for (%s, %s)",
+                    len(head_data), c_id, m_id,
+                )
+
+        if warm_spill and head_data:
+            warm_mb = float(getattr(Telegram, "WARM_HEAD_SPILL_MB", 2.0) or 0.0)
+            unique_id = getattr(file_id, "unique_id", None)
+            if warm_mb > 0 and spill_cache.spill_enabled() and isinstance(unique_id, str) and unique_id:
+                spill_cache.enqueue_spill(int(c_id), int(m_id), unique_id, 0, head_data)
+                target_bytes = min(file_size, max(0, int(warm_mb * 1024 * 1024)))
+                spill_key = (int(c_id), int(m_id))
+                if target_bytes > len(head_data) and (
+                    spill_key not in _in_flight_warm_spills or _in_flight_warm_spills[spill_key].done()
+                ):
+                    await _ensure_fetch_handles()
+                    _in_flight_warm_spills[spill_key] = asyncio.create_task(
+                        _warm_spill_tail_chunks(
+                            int(c_id),
+                            int(m_id),
+                            unique_id,
+                            file_size,
+                            len(head_data),
+                            target_bytes,
+                            fetch_streamer,
+                            fetch_session,
+                            fetch_location,
+                        )
+                    )
     except Exception as e:
         LOGGER.warning("HeadCache pre-buffering error: %s", e)
 
@@ -2440,6 +2938,7 @@ async def prefetch_stream_head(
     size_kb: Optional[int] = None,
     chat_id: Optional[int] = None,
     message_id: Optional[int] = None,
+    warm_spill: bool = False,
 ) -> None:
     """Asynchronously fetch the first 256 KB of a media file into HeadCache with single-flight deduplication."""
     c_id = chat_id if chat_id is not None else getattr(file_id, "chat_id", None)
@@ -2455,7 +2954,17 @@ async def prefetch_stream_head(
             pass
         return
 
-    task = asyncio.create_task(_do_prefetch_stream_head(file_id, streamer, session_pool, size_kb, chat_id=c_id, message_id=m_id))
+    task = asyncio.create_task(
+        _do_prefetch_stream_head(
+            file_id,
+            streamer,
+            session_pool,
+            size_kb,
+            chat_id=c_id,
+            message_id=m_id,
+            warm_spill=warm_spill,
+        )
+    )
     _in_flight_head_fetches[key] = task
     try:
         await task

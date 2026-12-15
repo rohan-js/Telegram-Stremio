@@ -13,6 +13,7 @@ from Backend import db
 from Backend.config import Telegram
 from Backend.fastapi.security.tokens import enforce_playback_token, verify_token
 from Backend.helper.insights import enrich_stream_meta, resolve_media_identity
+from Backend.helper.subtitles import normalize_subtitle_to_vtt
 from Backend.helper.custom_dl import client_dc_avg_mbps
 from Backend.helper.disk_cache import (
     evict_lru,
@@ -221,6 +222,7 @@ async def subtitle_handler(
     name: str,
     exp: Optional[int] = None,
     sig: Optional[str] = None,
+    format: Optional[str] = None,
     token_data: dict = Depends(verify_token),
 ):
     _sr("enforce_playback_token", enforce_playback_token)(token_data)
@@ -251,11 +253,20 @@ async def subtitle_handler(
             downloaded.close()
         except Exception:
             pass
+        src_ext = Path(file_name).suffix.lower()
+        want_vtt = (str(format or "").strip().lower() == "vtt") or str(name or "").lower().endswith(".vtt")
+        if want_vtt and src_ext in {".srt", ".ass", ".ssa"}:
+            data = _sr("normalize_subtitle_to_vtt", normalize_subtitle_to_vtt)(data, file_name)
+            media_type = "text/vtt; charset=utf-8"
+            out_name = f"{Path(file_name).stem}.vtt"
+        else:
+            media_type = _sr("subtitle_mime_type", subtitle_mime_type)(file_name)
+            out_name = Path(file_name).name
         return StreamingResponse(
             iter([data]),
-            media_type=_sr("subtitle_mime_type", subtitle_mime_type)(file_name),
+            media_type=media_type,
             headers={
-                "Content-Disposition": _sr("_content_disposition", _content_disposition)(Path(file_name).name),
+                "Content-Disposition": _sr("_content_disposition", _content_disposition)(out_name),
                 "Cache-Control": "private, max-age=3600",
             },
         )

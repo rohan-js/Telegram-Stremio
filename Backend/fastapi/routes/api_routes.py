@@ -330,6 +330,110 @@ async def delete_request_api(request_id: str) -> dict:
     return {"status": "success", "message": "Request deleted."}
 
 
+async def fulfill_request_api(request_id: str, payload: Optional[dict] = None) -> dict:
+    from bson import ObjectId
+    from Backend import db
+    from Backend.helper import requests_manager
+    from Backend.helper.torrent_downloads import TORRENT_DOWNLOAD_MANAGER
+
+    try:
+        oid = ObjectId(request_id)
+    except Exception:
+        raise HTTPException(status_code=404, detail="Request not found.")
+
+    doc = await requests_manager._coll().find_one({"_id": oid})
+    if not doc:
+        raise HTTPException(status_code=404, detail="Request not found.")
+
+    info_hash = str((payload or {}).get("info_hash") or "").strip().lower()
+    if not info_hash:
+        media_type = "tv" if doc.get("media_type") in ("tv", "series") else "movie"
+        ors = []
+        if doc.get("imdb_id"):
+            ors.append({"imdb_id": doc.get("imdb_id")})
+        if doc.get("tmdb_id") is not None:
+            ors.append({"tmdb_id": doc.get("tmdb_id")})
+        if ors:
+            for i in range(1, db.current_db_index + 1):
+                media_doc = await db.dbs[f"storage_{i}"][media_type].find_one({"$or": ors})
+                if not media_doc:
+                    continue
+                if media_type == "movie":
+                    for q in media_doc.get("telegram") or []:
+                        if q.get("info_hash"):
+                            info_hash = str(q["info_hash"]).strip().lower()
+                            break
+                else:
+                    for season in media_doc.get("seasons") or []:
+                        for ep in season.get("episodes") or []:
+                            for q in ep.get("telegram") or []:
+                                if q.get("info_hash"):
+                                    info_hash = str(q["info_hash"]).strip().lower()
+                                    break
+                            if info_hash:
+                                break
+                        if info_hash:
+                            break
+                if info_hash:
+                    break
+
+    if not info_hash:
+        raise HTTPException(
+            status_code=400,
+            detail="No torrent info_hash available for this request. Provide info_hash or ensure a torrent source exists.",
+        )
+
+    ok, msg, job = await TORRENT_DOWNLOAD_MANAGER.queue_from_info_hash(
+        None,
+        info_hash,
+        requester_user_id=None,
+        status_message_chat_id=0,
+        status_message_id=0,
+        auto_upload=True,
+    )
+    if not ok:
+        raise HTTPException(status_code=400, detail=msg)
+    return {
+        "status": "success",
+        "message": msg,
+        "info_hash": info_hash,
+        "job": job,
+    }
+
+
+async def get_admin_invites_api() -> dict:
+    from Backend import db
+
+    invites = await db.list_invite_codes()
+    return {"status": "success", "invites": invites}
+
+
+async def create_admin_invite_api(payload: dict) -> dict:
+    from Backend import db
+
+    data = payload or {}
+    daily = data.get("daily_limit_gb")
+    monthly = data.get("monthly_limit_gb")
+    invite = await db.create_invite_code(
+        name_prefix=str(data.get("name_prefix") or "Invite"),
+        max_uses=int(data.get("max_uses") or 1),
+        expires_in_days=int(data.get("expires_in_days") if data.get("expires_in_days") is not None else 7),
+        daily_limit_gb=float(daily) if daily not in (None, "", 0, "0") else None,
+        monthly_limit_gb=float(monthly) if monthly not in (None, "", 0, "0") else None,
+        subscription_exempt=bool(data.get("subscription_exempt", False)),
+        created_by="admin",
+    )
+    return {"status": "success", "invite": invite}
+
+
+async def revoke_admin_invite_api(code: str) -> dict:
+    from Backend import db
+
+    if not await db.revoke_invite_code(code):
+        raise HTTPException(status_code=404, detail="Invite code not found.")
+    return {"status": "success", "message": "Invite revoked."}
+
+
 async def get_health_api(force: bool = False) -> dict:
     return await run_health_checks(force=force)
 
@@ -1810,11 +1914,21 @@ async def get_admin_stats_api() -> dict:
         LOGGER.error(f"[Stats] overview merge failed: {exc}")
         overview = {}
 
+    try:
+        from Backend.helper import custom_dl as _custom_dl
+        _lane_fn = getattr(_custom_dl, "get_egress_lane_summary", None)
+        egress_lanes = _lane_fn() if callable(_lane_fn) else {}
+        if asyncio.iscoroutine(egress_lanes):
+            egress_lanes = await egress_lanes
+    except Exception:
+        egress_lanes = {}
+
     return {
         "cache_size": cache_size,
         "total_bots": len(multi_clients),
         "bot_workloads": bot_stats,
         "egress": overview.get("egress") or {},
+        "egress_lanes": egress_lanes if isinstance(egress_lanes, dict) else {},
         "vps_outbound": overview.get("vps_outbound") or {},
         "api_tokens": overview.get("api_tokens") or [],
         "movies": overview.get("movies") or 0,

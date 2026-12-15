@@ -62,9 +62,10 @@ function fmt(value, suffix = '') {
 }
 
 function card(title, value, detail, icon, tone = 'primary') {
-  const color = tone === 'accent' ? 'var(--accent)' : 'var(--primary)';
+  const color = tone === 'danger' ? '#ef4444' : tone === 'accent' ? 'var(--accent)' : 'var(--primary)';
+  const ring = tone === 'danger' ? 'border-red-500/40' : '';
   return `
-    <div class="glass-panel rounded-3xl p-5">
+    <div class="glass-panel rounded-3xl p-5 ${ring}">
       <div class="flex items-center justify-between gap-3">
         <div class="w-10 h-10 rounded-full flex items-center justify-center" style="background: color-mix(in srgb, ${color} 18%, transparent); color: ${color};">
           <i class="fa-solid ${icon}"></i>
@@ -85,7 +86,23 @@ async function loadReadiness() {
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || 'Readiness check failed');
     const checks = data.checks || {};
-    cards.innerHTML = [
+    let cert = null;
+
+    let certCard = null;
+    try {
+      const hres = await fetch('/api/admin/health?force=1');
+      if (hres.ok) {
+        const hdata = await hres.json();
+        cert = (hdata.sections || []).find(s => s.key === 'ssl_cert') || null;
+        if (cert) {
+          const tone = cert.status === 'ok' ? 'primary' : (cert.status === 'warning' ? 'accent' : 'danger');
+          const expiry = cert.expiry_date ? new Date(cert.expiry_date).toLocaleDateString() : 'unknown';
+          certCard = card('SSL Cert', `${cert.days_left} days`, `expires ${expiry}`, 'fa-shield-halved', tone);
+        }
+      }
+    } catch (e) { /* ignore cert fetch errors */ }
+
+    const baseCards = [
       card('Status', data.status || 'unknown', `generated ${new Date(data.generated_at).toLocaleString()}`, 'fa-circle-check', data.status === 'ready' ? 'primary' : 'accent'),
       card('Tokens', fmt(checks.api_tokens), `global active limit ${fmt(checks.global_stream_limit)}`, 'fa-key'),
       card('Streams', fmt(checks.active_streams), 'currently active', 'fa-tower-broadcast'),
@@ -94,15 +111,21 @@ async function loadReadiness() {
       card('Subscription', checks.subscription_enabled ? 'Enabled' : 'Disabled', checks.public_beta_enabled ? 'public beta mode on' : 'public beta mode off', 'fa-credit-card'),
       card('Invites', fmt(checks.invited_users), checks.invite_only ? 'invite-only' : 'open access', 'fa-user-check'),
       card('WARP', (checks.warp || {}).mode || 'unknown', (checks.warp || {}).enabled ? 'Telegram proxy enabled' : 'direct route', 'fa-route')
-    ].join('');
+    ];
+    cards.innerHTML = certCard ? [...baseCards, certCard].join('') : baseCards.join('');
 
     const warnings = document.getElementById('warnings');
-    if ((data.warnings || []).length) {
+    const warnList = [...(data.warnings || [])];
+    if (cert && cert.status !== 'ok') {
+      const expiry = cert.expiry_date ? new Date(cert.expiry_date).toLocaleDateString() : 'unknown';
+      warnList.push(`SSL certificate expires in ${cert.days_left} days (${expiry}). Renew before it lapses.`);
+    }
+    if (warnList.length) {
       warnings.classList.remove('hidden');
       warnings.innerHTML = `
         <h2 class="text-lg font-extrabold text-red-300 mb-2"><i class="fa-solid fa-triangle-exclamation mr-2"></i>Needs Attention</h2>
         <ul class="list-disc ml-5 text-sm text-text-secondary space-y-1">
-          ${(data.warnings || []).map(w => `<li>${escapeHtml(w)}</li>`).join('')}
+          ${warnList.map(w => `<li>${escapeHtml(w)}</li>`).join('')}
         </ul>`;
     } else {
       warnings.classList.add('hidden');

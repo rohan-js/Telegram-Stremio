@@ -462,6 +462,10 @@ class Telegram:
         DISK_CACHE_FIRST_MB = float(getenv("DISK_CACHE_FIRST_MB", "0") or 0)
     except Exception:
         DISK_CACHE_FIRST_MB = 0.0
+    try:
+        WARM_HEAD_SPILL_MB = float(getenv("WARM_HEAD_SPILL_MB", "2.0") or 2.0)
+    except Exception:
+        WARM_HEAD_SPILL_MB = 2.0
 
     # ExoPlayer Seek & Scrub Micro-Range Coalescing
     SEEK_COALESCING_ENABLED = getenv("SEEK_COALESCING_ENABLED", "true").lower() == "true"
@@ -650,3 +654,10 @@ class Telegram:
         VPS_OUTBOUND_MONTHLY_LIMIT_BYTES = int(getenv("VPS_OUTBOUND_MONTHLY_LIMIT_BYTES", str(10 * 1024 ** 4)) or 10 * 1024 ** 4)
     except Exception:
         VPS_OUTBOUND_MONTHLY_LIMIT_BYTES = 10 * 1024 ** 4
+
+    # -------------------------------
+    # Optional Trakt OAuth & Scrobble
+    # -------------------------------
+    TRAKT_CLIENT_ID = getenv("TRAKT_CLIENT_ID", "").strip()
+    TRAKT_CLIENT_SECRET = getenv("TRAKT_CLIENT_SECRET", "").strip()
+    TRAKT_REDIRECT_URI = getenv("TRAKT_REDIRECT_URI", "").strip()

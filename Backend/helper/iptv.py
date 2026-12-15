@@ -12,6 +12,7 @@ import httpx
 from pymongo import ASCENDING, ReplaceOne
 
 from Backend.config import Telegram
+from Backend.helper.production_ops import BACKGROUND_JOB_LOCK
 from Backend.logger import LOGGER
 
 
@@ -239,6 +240,11 @@ async def sync_iptv_data(db, force: bool = False) -> dict:
         return {"started": False, "reason": "sync_already_running"}
 
     async with _sync_lock:
+        async with BACKGROUND_JOB_LOCK:
+            return await _sync_iptv_data_locked(db, force=force)
+
+
+async def _sync_iptv_data_locked(db, force: bool = False) -> dict:
         settings = await get_iptv_settings(db)
         if not settings["enabled"] and not force:
             return {"started": False, "reason": "iptv_disabled"}

@@ -96,6 +96,10 @@
             <div id="stat-workloads">
                 <div class="empty-state">Loading bot data...</div>
             </div>
+            <h3 class="hz-subhead" style="margin-top:1.25rem"><i class="fa-solid fa-route"></i> Per-Egress-Lane Telemetry</h3>
+            <div id="egress-lanes-card" class="hz-card">
+                <div class="empty-state">Loading egress lane telemetry...</div>
+            </div>
         </div>
     </div>
 
@@ -317,6 +321,34 @@
                     <tbody>${rows}</tbody></table></div>`;
             } else {
                 workloadsWrap.innerHTML = '<div class="empty-state">No bot data available</div>';
+            }
+
+            const lanesWrap = document.getElementById('egress-lanes-card');
+            if (lanesWrap) {
+                const lanes = data.egress_lanes || {};
+                const entries = Object.entries(lanes);
+                if (entries.length) {
+                    const rows = entries.map(([lane, info]) => {
+                        const obj = (info && typeof info === 'object') ? info : { value: info };
+                        const active = obj.active ?? obj.active_streams ?? obj.inflight ?? '—';
+                        const mbps = obj.avg_mbps != null ? Number(obj.avg_mbps).toFixed(2) + ' MB/s' : '—';
+                        const bytesVal = obj.bytes ?? obj.total_bytes;
+                        const bytesTxt = bytesVal != null ? (Number(bytesVal) / (1024 * 1024)).toFixed(1) + ' MB' : '—';
+                        const errTxt = obj.failures ?? obj.errors ?? 0;
+                        return `<tr>
+                            <td class="bt-name">${escapeHtml(lane)}</td>
+                            <td>${escapeHtml(active)}</td>
+                            <td>${escapeHtml(mbps)}</td>
+                            <td>${escapeHtml(bytesTxt)}</td>
+                            <td>${escapeHtml(errTxt)}</td>
+                        </tr>`;
+                    }).join('');
+                    lanesWrap.innerHTML = `<div class="bot-table-wrap"><table class="bot-table">
+                        <thead><tr><th>Lane</th><th>Active</th><th>Avg Speed</th><th>Transferred</th><th>Errors</th></tr></thead>
+                        <tbody>${rows}</tbody></table></div>`;
+                } else {
+                    lanesWrap.innerHTML = '<div class="hz-msg">No egress-lane telemetry reported yet.</div>';
+                }
             }
         } catch (err) {
             console.error(err);

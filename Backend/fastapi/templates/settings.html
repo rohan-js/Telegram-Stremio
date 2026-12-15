@@ -1070,6 +1070,135 @@ document.addEventListener('DOMContentLoaded', sessLoadStatus);
             <button class="add-btn" onclick="addItem('multi_tokens')">+ Add Token</button>
         </div>
     </div>
+
+    <!-- ── Streaming & Smart Routing ───────────────────────────────────── -->
+    <div class="settings-card">
+        <h2><i class="fa-solid fa-bolt"></i> Streaming &amp; Smart Routing</h2>
+        <p style="font-size:0.83rem;color:var(--text-sec);margin-bottom:1rem">
+            Hot-reloadable streaming, smart-routing, caching, signed-URL, and anomaly-alert settings.
+        </p>
+        <div class="space-y-4">
+            <label class="toggle-wrap">
+                <input type="checkbox" class="toggle-input" id="smart_routing_probe_enabled"
+                    {% if settings.smart_routing_probe_enabled %}checked{% endif %}>
+                <span class="toggle-track"></span>
+                <span class="toggle-label">
+                    <strong>Smart Routing Probe</strong>
+                    <span style="color:var(--text-sec);font-size:0.8rem;display:block">Probe fastest client/DC on open stream requests</span>
+                </span>
+            </label>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                    <label class="s-label" for="smart_routing_probe_trust_sec">Probe Trust Window (sec)</label>
+                    <input type="number" step="0.5" min="0" max="600" id="smart_routing_probe_trust_sec" class="s-input"
+                        value="{{ settings.smart_routing_probe_trust_sec if settings.smart_routing_probe_trust_sec is defined else 60.0 }}">
+                </div>
+                <div>
+                    <label class="s-label" for="smart_routing_probe_overlap_sec">Probe Overlap (sec)</label>
+                    <input type="number" step="0.1" min="0" max="5" id="smart_routing_probe_overlap_sec" class="s-input"
+                        value="{{ settings.smart_routing_probe_overlap_sec if settings.smart_routing_probe_overlap_sec is defined else 0.4 }}">
+                </div>
+            </div>
+
+            <label class="toggle-wrap">
+                <input type="checkbox" class="toggle-input" id="smart_routing_hedge_enabled"
+                    {% if settings.smart_routing_hedge_enabled %}checked{% endif %}>
+                <span class="toggle-track"></span>
+                <span class="toggle-label">
+                    <strong>Smart Routing Hedge</strong>
+                    <span style="color:var(--text-sec);font-size:0.8rem;display:block">Race a backup client when a chunk fetch stalls</span>
+                </span>
+            </label>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                    <label class="s-label" for="smart_routing_hedge_delay_sec">Hedge Delay (sec)</label>
+                    <input type="number" step="0.1" min="0.1" max="5" id="smart_routing_hedge_delay_sec" class="s-input"
+                        value="{{ settings.smart_routing_hedge_delay_sec if settings.smart_routing_hedge_delay_sec is defined else 0.5 }}">
+                </div>
+                <div>
+                    <label class="s-label" for="smart_routing_hedge_max_concurrent">Max Concurrent Hedges</label>
+                    <input type="number" min="1" max="16" id="smart_routing_hedge_max_concurrent" class="s-input"
+                        value="{{ settings.smart_routing_hedge_max_concurrent if settings.smart_routing_hedge_max_concurrent is defined else 6 }}">
+                </div>
+            </div>
+
+            <label class="toggle-wrap">
+                <input type="checkbox" class="toggle-input" id="stream_picker_prebuffer_enabled"
+                    {% if settings.stream_picker_prebuffer_enabled %}checked{% endif %}>
+                <span class="toggle-track"></span>
+                <span class="toggle-label">
+                    <strong>Stream Picker Pre-Buffering</strong>
+                    <span style="color:var(--text-sec);font-size:0.8rem;display:block">Pre-fetch Chunk 0 into RAM when listing streams</span>
+                </span>
+            </label>
+
+            <label class="toggle-wrap">
+                <input type="checkbox" class="toggle-input" id="stream_list_cache_enabled"
+                    {% if settings.stream_list_cache_enabled %}checked{% endif %}>
+                <span class="toggle-track"></span>
+                <span class="toggle-label">
+                    <strong>Stream List Cache</strong>
+                    <span style="color:var(--text-sec);font-size:0.8rem;display:block">Cache Stremio stream responses briefly</span>
+                </span>
+            </label>
+            <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div>
+                    <label class="s-label" for="stream_list_cache_ttl_sec">List Cache TTL (sec)</label>
+                    <input type="number" min="1" max="300" id="stream_list_cache_ttl_sec" class="s-input"
+                        value="{{ settings.stream_list_cache_ttl_sec if settings.stream_list_cache_ttl_sec is defined else 20 }}">
+                </div>
+                <div>
+                    <label class="s-label" for="parallel">Parallel Workers (1–4)</label>
+                    <input type="number" min="1" max="4" id="parallel" class="s-input"
+                        value="{{ settings.parallel if settings.parallel is defined else 1 }}">
+                </div>
+                <div>
+                    <label class="s-label" for="pre_fetch">Pre-Fetch Chunks (1–2)</label>
+                    <input type="number" min="1" max="2" id="pre_fetch" class="s-input"
+                        value="{{ settings.pre_fetch if settings.pre_fetch is defined else 1 }}">
+                </div>
+            </div>
+
+            <hr class="divider">
+
+            <label class="toggle-wrap">
+                <input type="checkbox" class="toggle-input" id="signed_urls_enabled"
+                    {% if settings.signed_urls_enabled %}checked{% endif %}>
+                <span class="toggle-track"></span>
+                <span class="toggle-label">
+                    <strong>Signed Stream URLs</strong>
+                    <span style="color:var(--text-sec);font-size:0.8rem;display:block">Attach HMAC expiry signatures to generated stream URLs</span>
+                </span>
+            </label>
+            <label class="toggle-wrap">
+                <input type="checkbox" class="toggle-input" id="require_signed_urls"
+                    {% if settings.require_signed_urls %}checked{% endif %}>
+                <span class="toggle-track"></span>
+                <span class="toggle-label">
+                    <strong>Require Signed URLs</strong>
+                    <span style="color:var(--text-sec);font-size:0.8rem;display:block">Reject unsigned /dl and /sub playback requests</span>
+                </span>
+            </label>
+            <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                    <label class="s-label" for="signed_urls_ttl_sec">Signed URL TTL (sec)</label>
+                    <input type="number" min="60" max="86400" id="signed_urls_ttl_sec" class="s-input"
+                        value="{{ settings.signed_urls_ttl_sec if settings.signed_urls_ttl_sec is defined else 21600 }}">
+                </div>
+                <div class="flex items-end pb-1">
+                    <label class="toggle-wrap">
+                        <input type="checkbox" class="toggle-input" id="anomaly_alerts_enabled"
+                            {% if settings.anomaly_alerts_enabled is not defined or settings.anomaly_alerts_enabled %}checked{% endif %}>
+                        <span class="toggle-track"></span>
+                        <span class="toggle-label">
+                            <strong>Anomaly Alerts</strong>
+                            <span style="color:var(--text-sec);font-size:0.8rem;display:block">Alert owner on suspicious token usage</span>
+                        </span>
+                    </label>
+                </div>
+            </div>
+        </div>
+    </div>
 </div><!-- /settings-root -->
 
 <!-- ── Restart overlay ──────────────────────────────────────────────────── -->
@@ -1483,6 +1612,21 @@ async function saveSettings() {
         announcement_channel:          (function(){const el=document.getElementById('announcement_channel');return el.dataset.id||extractChannelId(el.value.trim());})(),
         skip_channel:                  (function(){const el=document.getElementById('skip_channel');return el.dataset.id||extractChannelId(el.value.trim());})(),
         delete_on_metadata_fail:       document.getElementById('delete_on_metadata_fail').checked,
+        smart_routing_probe_enabled:        document.getElementById('smart_routing_probe_enabled').checked,
+        smart_routing_probe_trust_sec:      parseFloat(document.getElementById('smart_routing_probe_trust_sec').value) || 60.0,
+        smart_routing_probe_overlap_sec:    parseFloat(document.getElementById('smart_routing_probe_overlap_sec').value) || 0.4,
+        smart_routing_hedge_enabled:        document.getElementById('smart_routing_hedge_enabled').checked,
+        smart_routing_hedge_delay_sec:      parseFloat(document.getElementById('smart_routing_hedge_delay_sec').value) || 0.5,
+        smart_routing_hedge_max_concurrent: parseInt(document.getElementById('smart_routing_hedge_max_concurrent').value, 10) || 6,
+        stream_picker_prebuffer_enabled:    document.getElementById('stream_picker_prebuffer_enabled').checked,
+        stream_list_cache_enabled:          document.getElementById('stream_list_cache_enabled').checked,
+        stream_list_cache_ttl_sec:          parseInt(document.getElementById('stream_list_cache_ttl_sec').value, 10) || 20,
+        parallel:                           parseInt(document.getElementById('parallel').value, 10) || 1,
+        pre_fetch:                          parseInt(document.getElementById('pre_fetch').value, 10) || 1,
+        signed_urls_enabled:                document.getElementById('signed_urls_enabled').checked,
+        signed_urls_ttl_sec:                parseInt(document.getElementById('signed_urls_ttl_sec').value, 10) || 21600,
+        require_signed_urls:                document.getElementById('require_signed_urls').checked,
+        anomaly_alerts_enabled:             document.getElementById('anomaly_alerts_enabled').checked,
     };
     const dsEl = document.getElementById('default_streaming');
     if (dsEl) payload.default_streaming = dsEl.checked ? 'userbot' : 'bots';
@@ -1625,6 +1769,24 @@ function renderSettings(s) {
     document.getElementById('mediaflow_proxy').checked = !!s.mediaflow_proxy;
     document.getElementById('mediaflow_password').value = s.mediaflow_password || '';
     toggleMediaflowFields();
+
+    if (document.getElementById('smart_routing_probe_enabled')) {
+        document.getElementById('smart_routing_probe_enabled').checked = (s.smart_routing_probe_enabled ?? true);
+        document.getElementById('smart_routing_probe_trust_sec').value = (s.smart_routing_probe_trust_sec ?? 60.0);
+        document.getElementById('smart_routing_probe_overlap_sec').value = (s.smart_routing_probe_overlap_sec ?? 0.4);
+        document.getElementById('smart_routing_hedge_enabled').checked = (s.smart_routing_hedge_enabled ?? true);
+        document.getElementById('smart_routing_hedge_delay_sec').value = (s.smart_routing_hedge_delay_sec ?? 0.5);
+        document.getElementById('smart_routing_hedge_max_concurrent').value = (s.smart_routing_hedge_max_concurrent ?? 6);
+        document.getElementById('stream_picker_prebuffer_enabled').checked = (s.stream_picker_prebuffer_enabled ?? true);
+        document.getElementById('stream_list_cache_enabled').checked = (s.stream_list_cache_enabled ?? true);
+        document.getElementById('stream_list_cache_ttl_sec').value = (s.stream_list_cache_ttl_sec ?? 20);
+        document.getElementById('parallel').value = (s.parallel ?? 1);
+        document.getElementById('pre_fetch').value = (s.pre_fetch ?? 1);
+        document.getElementById('signed_urls_enabled').checked = !!s.signed_urls_enabled;
+        document.getElementById('signed_urls_ttl_sec').value = (s.signed_urls_ttl_sec ?? 21600);
+        document.getElementById('require_signed_urls').checked = !!s.require_signed_urls;
+        document.getElementById('anomaly_alerts_enabled').checked = (s.anomaly_alerts_enabled ?? true);
+    }
 
     const titles = s.channel_titles || {};
     rebuildAuthChannels(s.auth_channels, s.anime_channels, titles);

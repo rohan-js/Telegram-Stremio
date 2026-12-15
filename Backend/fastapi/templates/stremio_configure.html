@@ -211,6 +211,38 @@ if (!navigator.clipboard) Object.defineProperty(navigator, 'clipboard', { value:
         <p class="cfg-hint">Toggle to hide a catalog; use arrows to reorder.</p>
     </div>
 
+    <div class="cfg-block">
+        <div class="cfg-title">Parental Filters</div>
+        <label style="display:flex;align-items:center;gap:8px;font-size:.86rem;cursor:pointer;margin-bottom:8px">
+            <input type="checkbox" id="cfg-kids-only">
+            Kids-only mode (G / TV-Y / TV-G / Animation &amp; Family)
+        </label>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+            <div>
+                <div class="cfg-hint" style="margin-top:0;margin-bottom:4px">Max Certification</div>
+                <select id="cfg-max-cert" style="width:100%;padding:8px 10px;border-radius:.6rem;border:1px solid var(--hairline);background:var(--surface);color:var(--text);font-size:.84rem">
+                    <option value="">No limit</option>
+                    <option value="G">G</option>
+                    <option value="PG">PG</option>
+                    <option value="PG-13">PG-13</option>
+                    <option value="R">R</option>
+                </select>
+            </div>
+            <div>
+                <div class="cfg-hint" style="margin-top:0;margin-bottom:4px">Exclude Genres (comma-separated)</div>
+                <input type="text" id="cfg-exclude-genres" placeholder="Horror, Thriller" style="width:100%;padding:8px 10px;border-radius:.6rem;border:1px solid var(--hairline);background:var(--surface);color:var(--text);font-size:.84rem">
+            </div>
+        </div>
+    </div>
+
+    <div class="cfg-block">
+        <div class="cfg-title">Trakt Scrobbling</div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border:1px solid var(--hairline);border-radius:.7rem;background:var(--surface)">
+            <span id="cfg-trakt-status" style="font-size:.82rem;color:var(--text-sec)">Optional: link your Trakt account for automatic scrobbling.</span>
+            <a href="trakt/auth" class="qchip" style="text-decoration:none;white-space:nowrap"><i class="fa-solid fa-link"></i> Connect Trakt</a>
+        </div>
+    </div>
+
     <button onclick="saveConfig()" class="btn-install" id="cfg-save" style="margin-top:8px">
         <i class="fa-solid fa-floppy-disk"></i> Save preferences
     </button>
@@ -239,7 +271,7 @@ if (!navigator.clipboard) Object.defineProperty(navigator, 'clipboard', { value:
 
 <script>
 const QUALITIES = ['480p', '720p', '1080p', '4K'];
-let cfg = { quality_sort: 'desc', quality_filter: [], hidden_catalogs: [], catalog_order: [] };
+let cfg = { quality_sort: 'desc', quality_filter: [], hidden_catalogs: [], catalog_order: [], kids_only: false, max_certification: '', exclude_genres: [] };
 let cfgCatalogs = [];
 
 function setSort(v) {
@@ -301,6 +333,17 @@ async function loadConfig() {
         cfgCatalogs = data.catalogs || [];
         if (!Array.isArray(cfg.quality_filter)) cfg.quality_filter = [];
         if (!Array.isArray(cfg.hidden_catalogs)) cfg.hidden_catalogs = [];
+        if (!Array.isArray(cfg.exclude_genres)) cfg.exclude_genres = [];
+        const kidsEl = document.getElementById('cfg-kids-only');
+        if (kidsEl) kidsEl.checked = !!cfg.kids_only;
+        const certEl = document.getElementById('cfg-max-cert');
+        if (certEl) certEl.value = cfg.max_certification || '';
+        const genEl = document.getElementById('cfg-exclude-genres');
+        if (genEl) genEl.value = cfg.exclude_genres.join(', ');
+        const traktEl = document.getElementById('cfg-trakt-status');
+        if (traktEl && (data.trakt_linked || cfg.trakt_linked)) {
+            traktEl.textContent = 'Trakt is connected to this token.';
+        }
         setSort(cfg.quality_sort || 'desc');
         renderQuality();
         renderCatalogs();
@@ -312,6 +355,12 @@ async function saveConfig() {
     const state = document.getElementById('cfg-state');
     btn.disabled = true;
     cfg.catalog_order = cfgCatalogs.map(c => catKey(c));
+    const kidsEl = document.getElementById('cfg-kids-only');
+    cfg.kids_only = kidsEl ? !!kidsEl.checked : false;
+    const certEl = document.getElementById('cfg-max-cert');
+    cfg.max_certification = certEl ? certEl.value : '';
+    const genEl = document.getElementById('cfg-exclude-genres');
+    cfg.exclude_genres = genEl ? genEl.value.split(',').map(s => s.trim()).filter(Boolean) : [];
     try {
         const res = await fetch('addon-config', {
             method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(cfg)
