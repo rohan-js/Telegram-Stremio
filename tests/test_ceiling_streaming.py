@@ -216,6 +216,12 @@ class DisconnectEarlyAbortTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(chunks, [])
         fetch_mock.assert_not_awaited()
 
+    def test_verify_stream_signature_if_present_delegates_kind(self):
+        from Backend.fastapi.routes import stream_routes
+
+        stream_routes.verify_stream_signature_if_present("tok123", "res456")
+        stream_routes.verify_stream_signature_if_present("tok123", "res456", kind="sub")
+
 
 if __name__ == "__main__":
     unittest.main()

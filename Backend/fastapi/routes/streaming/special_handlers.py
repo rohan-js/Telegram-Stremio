@@ -226,7 +226,7 @@ async def subtitle_handler(
     _sr("enforce_playback_token", enforce_playback_token)(token_data)
     verify_sig_fn = _sr("verify_stream_signature_if_present", None)
     if verify_sig_fn is not None:
-        verify_sig_fn(token, id, exp=exp, sig=sig)
+        verify_sig_fn(token, id, exp=exp, sig=sig, kind="sub")
     try:
         decoded = await _sr("decode_string", decode_string)(id)
     except InvalidHash:

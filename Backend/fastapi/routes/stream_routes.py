@@ -85,9 +85,10 @@ def verify_stream_signature_if_present(
     resource_id: str,
     exp: Optional[int] = None,
     sig: Optional[str] = None,
+    kind: str = "dl",
 ) -> None:
     if _verify_stream_signature_impl is not None:
-        _verify_stream_signature_impl(token, resource_id, exp=exp, sig=sig)
+        _verify_stream_signature_impl(kind, token, resource_id, exp=exp, sig=sig)
 import asyncio
 from pyrogram.file_id import FileId
 
