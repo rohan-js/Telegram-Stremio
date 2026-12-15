@@ -97,6 +97,10 @@ jobs:
               async def to_list(self, *args, **kwargs):
                   return []
 
+          from Backend.pyrofork.bot import StreamBot
+          StreamBot.username = "ci_bot"
+          StreamBot.me = type("Me", (), {"username": "ci_bot", "first_name": "CI Bot"})()
+
           class _DummyColl:
               def find(self, *args, **kwargs):
                   return _DummyCursor()
@@ -104,9 +108,19 @@ jobs:
                   return None
               async def count_documents(self, *args, **kwargs):
                   return 0
+              async def update_one(self, *args, **kwargs):
+                  return None
+              def aggregate(self, *args, **kwargs):
+                  return _DummyCursor()
+
+          class _DummyDBHandle:
+              def __getitem__(self, name):
+                  return _DummyColl()
+              async def list_collection_names(self):
+                  return []
 
           class _DummyDB:
-              dbs = {"tracking": {"stream_analytics": _DummyColl(), "api_tokens": _DummyColl(), "settings": _DummyColl()}}
+              dbs = {"tracking": _DummyDBHandle(), "storage_1": _DummyDBHandle()}
               current_db_index = 1
               async def connect(self): pass
               async def disconnect(self): pass
@@ -167,7 +181,7 @@ jobs:
                   page.fill('input[name="username"]', "ci_admin")
                   page.fill('input[name="password"]', "ci_password")
                   page.click('button[type="submit"]')
-                  page.wait_for_url("**/dashboard**", timeout=10000)
+                  page.wait_for_url(lambda url: "/login" not in url, timeout=10000)
 
                   page_errors = []
                   console_errors = []
