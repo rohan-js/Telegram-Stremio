@@ -150,6 +150,7 @@ jobs:
               "Backend.fastapi.routes.template_routes",
               "Backend.fastapi.routes.api_routes",
               "Backend.helper.analytics",
+              "Backend.helper.health",
               "Backend.helper.production_ops",
               "Backend.helper.session_auth",
               "Backend.helper.settings_manager",
