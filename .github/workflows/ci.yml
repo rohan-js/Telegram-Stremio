@@ -145,6 +145,8 @@ jobs:
           for mod_name in (
               "Backend.fastapi.routes.template_routes",
               "Backend.fastapi.routes.api_routes",
+              "Backend.helper.analytics",
+              "Backend.helper.production_ops",
           ):
               import importlib
               mod = importlib.import_module(mod_name)
