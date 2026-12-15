@@ -96,6 +96,10 @@ jobs:
                   return self
               async def to_list(self, *args, **kwargs):
                   return []
+              def __aiter__(self):
+                  return self
+              async def __anext__(self):
+                  raise StopAsyncIteration
 
           from Backend.pyrofork.bot import StreamBot
           StreamBot.username = "ci_bot"
@@ -147,6 +151,8 @@ jobs:
               "Backend.fastapi.routes.api_routes",
               "Backend.helper.analytics",
               "Backend.helper.production_ops",
+              "Backend.helper.session_auth",
+              "Backend.helper.settings_manager",
           ):
               import importlib
               mod = importlib.import_module(mod_name)
