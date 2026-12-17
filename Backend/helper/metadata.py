@@ -143,6 +143,8 @@ def extract_absolute_episode(filename: str, parsed: dict | None = None) -> int |
 
     name = filename or ""
     cleaned = re.sub(r"\.[a-z0-9]{2,4}$", " ", name, flags=re.I)
+    cleaned = re.sub(r"(?i)(?:^|[\s._-])(?:E[._-]?AC3|AC3|DDP?)[._-]?(?:[1257][._][01])?(?=[\s._-]|$)", " ", cleaned)
+    cleaned = re.sub(r"(?i)(?:^|[\s._-])(?:[1257][._][01]|10bit|8bit)(?=[\s._-]|$)", " ", cleaned)
     cleaned = _RELEASE_GROUP_RE.sub(" ", cleaned)
     cleaned = _RES_WITH_P_RE.sub(" ", cleaned)
     if not _RES_WITH_P_RE.search(name):
@@ -951,7 +953,7 @@ async def metadata(
                 match_details,
                 filename,
             )
-        elif absolute and episode:
+        elif absolute and episode and anime_channel:
             LOGGER.info(f"Fetching Anime/TV metadata (absolute): {title} E{int(episode)}")
             if not explicit_default_id:
                 anime_result = await fetch_anime_metadata(

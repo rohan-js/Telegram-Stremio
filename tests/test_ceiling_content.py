@@ -162,7 +162,8 @@ class CeilingContentTests(unittest.IsolatedAsyncioTestCase):
             "episode_number": 17,
             "is_anime": True,
         }
-        with patch.object(meta_mod, "encode_string", AsyncMock(return_value="enc")), \
+        with patch.object(meta_mod, "_is_anime_channel", return_value=True), \
+             patch.object(meta_mod, "encode_string", AsyncMock(return_value="enc")), \
              patch.object(meta_mod, "fetch_anime_metadata", AsyncMock(return_value=anime_payload)) as mock_anime, \
              patch.object(meta_mod, "fetch_movie_metadata", AsyncMock()) as mock_movie:
             res = await meta_mod.metadata("One Piece - 1172 1080p.mkv", 12345, 99)
@@ -172,6 +173,11 @@ class CeilingContentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res["episode_number"], 17)
         mock_anime.assert_awaited_once()
         mock_movie.assert_not_awaited()
+
+    def test_audio_channel_tokens_not_parsed_as_absolute_episode(self):
+        fn = "Ramayana_2026_Malayalam_DS4K_1080p_JHS_WEB_Rip_E_AC3_5_1_10bit_HEVC.mkv"
+        self.assertIsNone(meta_mod.extract_absolute_episode(fn))
+        self.assertFalse(meta_mod.is_absolute_episode({}, fn))
 
     async def test_requester_user_ids_notification_dedupe(self):
         fake_docs = []
