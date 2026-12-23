@@ -21,7 +21,7 @@ RUN apt-get update && \
     done
 
 WORKDIR /app
-COPY pyproject.toml uv.lock ./
+COPY pyproject.toml uv.lock .python-version ./
 RUN uv sync --locked --no-dev
 COPY . .
 RUN chmod +x start.sh
