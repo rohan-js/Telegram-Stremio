@@ -276,9 +276,9 @@ class Telegram:
     except Exception:
         GEMINI_MATCHER_TIMEOUT_SECONDS = 0.9
     try:
-        GEMINI_MATCHER_MAX_CANDIDATES = max(2, min(8, int(getenv("GEMINI_MATCHER_MAX_CANDIDATES", "4") or 4)))
+        GEMINI_MATCHER_MAX_CANDIDATES = max(2, min(8, int(getenv("GEMINI_MATCHER_MAX_CANDIDATES", "6") or 6)))
     except Exception:
-        GEMINI_MATCHER_MAX_CANDIDATES = 4
+        GEMINI_MATCHER_MAX_CANDIDATES = 6
     try:
         GEMINI_MATCHER_MIN_TOP_MARGIN = float(getenv("GEMINI_MATCHER_MIN_TOP_MARGIN", "8") or 8)
     except Exception:

@@ -18,6 +18,7 @@ from Backend.helper.metadata_matcher import (
     choose_best_candidate,
     decision_metadata,
     enrich_candidate_identity,
+    extract_languages_from_title,
     normalize_title,
 )
 from Backend.helper.gemini_matcher import maybe_rerank_with_gemini
@@ -554,6 +555,10 @@ async def _movie_candidates(variants: list[str], year=None, limit: int = 8) -> l
                     media_type="movie",
                     tmdb_id=tmdb_id,
                     popularity=float(getattr(item, "popularity", 0.0) or 0.0),
+                    original_language=getattr(item, "original_language", None),
+                    original_title=getattr(item, "original_title", None) or getattr(item, "original_name", None),
+                    overview=getattr(item, "overview", None),
+                    vote_count=int(getattr(item, "vote_count", 0) or 0),
                     raw=item,
                 ))
         except Exception as e:
@@ -590,6 +595,10 @@ async def _tv_candidates(variants: list[str], year=None, limit: int = 8) -> list
                     media_type="tv",
                     tmdb_id=tmdb_id,
                     popularity=float(getattr(item, "popularity", 0.0) or 0.0),
+                    original_language=getattr(item, "original_language", None),
+                    original_title=getattr(item, "original_title", None) or getattr(item, "original_name", None),
+                    overview=getattr(item, "overview", None),
+                    vote_count=int(getattr(item, "vote_count", 0) or 0),
                     raw=item,
                 ))
         except Exception as e:
@@ -611,6 +620,7 @@ async def resolve_movie_match(title: str, year=None, raw_title: str | None = Non
         year=_safe_year(year),
         media_type="movie",
         title_variants=variants,
+        languages=extract_languages_from_title(raw_title or title),
     )
     candidates = await _movie_candidates(variants, year)
     decision = choose_best_candidate(intent, candidates)
@@ -633,6 +643,7 @@ async def resolve_tv_match(title: str, season=None, episode=None, year=None, sea
         year=_safe_year(year),
         media_type="tv",
         title_variants=variants,
+        languages=extract_languages_from_title(raw_title or title),
         season=season,
         episode=episode,
         season_pack=season_pack,
@@ -946,7 +957,7 @@ async def metadata(
                     set_match_failure(channel, msg_id, match_details)
                     LOGGER.warning(f"TV metadata match failed for {filename}: {match_details.get('match_rejection_reason')}")
                     return None
-                default_id = candidate.imdb_id or candidate.tmdb_id
+                default_id = candidate.tmdb_id or candidate.imdb_id
             fetched = await fetch_tv_metadata(title, season, episode, encoded_string, year, quality, default_id)
             result = _attach_match_details(
                 _preserve_candidate_identity(fetched, candidate),
@@ -969,7 +980,7 @@ async def metadata(
             if not explicit_default_id and not default_id:
                 candidate, match_details = await resolve_tv_match(title, 1, int(episode), year, raw_title=filename, parsed=parsed)
                 if candidate:
-                    default_id = candidate.imdb_id or candidate.tmdb_id
+                    default_id = candidate.tmdb_id or candidate.imdb_id
             if default_id or anime_channel:
                 fetched = await fetch_tv_metadata(title, 1, int(episode), encoded_string, year, quality, default_id)
                 result = _attach_match_details(
@@ -993,7 +1004,7 @@ async def metadata(
                     set_match_failure(channel, msg_id, match_details)
                     LOGGER.warning(f"TV season-pack metadata match failed for {filename}: {match_details.get('match_rejection_reason')}")
                     return None
-                default_id = candidate.imdb_id or candidate.tmdb_id
+                default_id = candidate.tmdb_id or candidate.imdb_id
             fetched = await fetch_tv_season_pack_metadata(title, season, encoded_string, year, quality, default_id)
             result = _attach_match_details(
                 _preserve_candidate_identity(fetched, candidate),
@@ -1017,7 +1028,7 @@ async def metadata(
                     set_match_failure(channel, msg_id, match_details)
                     LOGGER.warning(f"Movie metadata match failed for {filename}: {match_details.get('match_rejection_reason')}")
                     return None
-                default_id = candidate.imdb_id or candidate.tmdb_id
+                default_id = candidate.tmdb_id or candidate.imdb_id
             fetched = await fetch_movie_metadata(title, encoded_string, year, quality, default_id)
             result = _attach_match_details(
                 _preserve_candidate_identity(fetched, candidate),

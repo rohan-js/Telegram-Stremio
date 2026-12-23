@@ -3,9 +3,11 @@ import unittest
 from Backend.helper.metadata_matcher import (
     MatchCandidate,
     MatchIntent,
+    _same_identity,
     build_title_variants,
     choose_best_candidate,
     enrich_candidate_identity,
+    extract_languages_from_title,
     normalize_title,
 )
 
@@ -262,6 +264,75 @@ class MetadataMatcherTests(unittest.TestCase):
         ])
         self.assertTrue(decision.accepted)
         self.assertIsNotNone(decision.candidate)
+
+    def test_same_identity_false_for_distinct_tmdb_ids_with_same_title_and_year(self):
+        left = MatchCandidate("tmdb", "The Priest", 2021, "movie", tmdb_id=663143)
+        right = MatchCandidate("tmdb", "The Priest", 2021, "movie", tmdb_id=913174)
+        self.assertFalse(_same_identity(left, right))
+
+        same = MatchCandidate("tmdb", "The Priest", 2021, "movie", tmdb_id=663143)
+        self.assertTrue(_same_identity(left, same))
+
+    def test_enrich_candidate_identity_blocks_cross_year_imdb_donation(self):
+        selected = MatchCandidate(
+            "tmdb",
+            "The Priest",
+            2021,
+            "movie",
+            tmdb_id=663143,
+            original_language="ml",
+            vote_count=34,
+        )
+        enriched = enrich_candidate_identity(selected, [
+            selected,
+            MatchCandidate("imdb", "The Priest", 2020, "movie", imdb_id="tt11912708"),
+        ])
+        self.assertIsNone(enriched.imdb_id)
+        self.assertEqual(enriched.tmdb_id, 663143)
+
+    def test_the_priest_2021_malayalam_selects_663143_over_homonyms_and_2020_short(self):
+        filename = "The.Priest.2021.Malayalam.1080p.WEB-DL.mkv"
+        langs = extract_languages_from_title(filename)
+        self.assertEqual(langs, ["ml"])
+        variants = build_title_variants(filename, "The Priest", 2021)
+        intent = MatchIntent(
+            raw_title="The Priest",
+            clean_title=variants[0],
+            year=2021,
+            media_type="movie",
+            title_variants=variants,
+            languages=langs,
+        )
+        candidates = [
+            MatchCandidate("tmdb", "The Priest", 2021, "movie", tmdb_id=913174, original_language="ar"),
+            MatchCandidate("tmdb", "The Priest", 2021, "movie", tmdb_id=844094, original_language="en"),
+            MatchCandidate("imdb", "The Priest", 2020, "movie", imdb_id="tt11912708"),
+            MatchCandidate("tmdb", "The Priest", 2021, "movie", tmdb_id=663143, original_language="ml", vote_count=34),
+        ]
+        decision = choose_best_candidate(intent, candidates)
+        self.assertTrue(decision.accepted)
+        self.assertEqual(decision.reason, "accepted")
+        self.assertIsNotNone(decision.candidate)
+        self.assertEqual(decision.candidate.tmdb_id, 663143)
+        enriched = enrich_candidate_identity(decision.candidate, candidates)
+        self.assertIsNone(enriched.imdb_id)
+
+    def test_homonym_without_language_hint_flags_ambiguous_match(self):
+        variants = build_title_variants("The.Priest.2021.1080p.WEB-DL.mkv", "The Priest", 2021)
+        intent = MatchIntent(
+            raw_title="The Priest",
+            clean_title=variants[0],
+            year=2021,
+            media_type="movie",
+            title_variants=variants,
+            languages=None,
+        )
+        decision = choose_best_candidate(intent, [
+            MatchCandidate("tmdb", "The Priest", 2021, "movie", tmdb_id=663143),
+            MatchCandidate("tmdb", "The Priest", 2021, "movie", tmdb_id=913174),
+        ])
+        self.assertTrue(decision.accepted)
+        self.assertEqual(decision.reason, "accepted_low_confidence:metadata_ambiguous_match")
 
 
 if __name__ == "__main__":

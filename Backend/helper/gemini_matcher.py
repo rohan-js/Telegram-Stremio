@@ -91,6 +91,22 @@ def _top_margin(candidates: list[dict]) -> float | None:
     return None
 
 
+def _has_homonym_collision(candidates: list[dict]) -> bool:
+    seen: dict[tuple[str, Any], set[str]] = {}
+    for candidate in candidates:
+        title = re.sub(r"\s+", " ", str(candidate.get("title") or "").strip().lower())
+        if not title:
+            continue
+        key = _candidate_key(candidate)
+        if not key:
+            continue
+        bucket = seen.setdefault((title, candidate.get("year")), set())
+        bucket.add(key)
+        if len(bucket) >= 2:
+            return True
+    return False
+
+
 def should_use_gemini(decision: MatchDecision) -> bool:
     if not _is_enabled():
         return False
@@ -103,7 +119,9 @@ def should_use_gemini(decision: MatchDecision) -> bool:
     if len(candidates) < 2:
         return False
     margin = _top_margin(candidates)
-    return margin is not None and margin <= Telegram.GEMINI_MATCHER_MIN_TOP_MARGIN
+    if margin is not None and margin <= Telegram.GEMINI_MATCHER_MIN_TOP_MARGIN:
+        return True
+    return _has_homonym_collision(candidates)
 
 
 def _cache_key(intent: MatchIntent, candidates: list[dict]) -> str:
@@ -174,14 +192,19 @@ def _prompt(intent: MatchIntent, candidates: list[dict]) -> str:
             "season": intent.season,
             "episode": intent.episode,
             "season_pack": intent.season_pack,
+            "languages": intent.languages or [],
         },
         "candidates": [
             {
                 "index": index,
                 "source": candidate.get("source"),
                 "title": candidate.get("title"),
+                "original_title": candidate.get("original_title"),
                 "year": candidate.get("year"),
                 "media_type": candidate.get("media_type"),
+                "original_language": candidate.get("original_language"),
+                "vote_count": candidate.get("vote_count"),
+                "overview": (candidate.get("overview") or "")[:180],
                 "imdb_id": candidate.get("imdb_id"),
                 "tmdb_id": candidate.get("tmdb_id"),
                 "score": candidate.get("score"),
@@ -199,7 +222,7 @@ def _gemini_request_body(prompt: str) -> dict:
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
         "generationConfig": {
             "temperature": 0,
-            "maxOutputTokens": 80,
+            "maxOutputTokens": 160,
             "responseMimeType": "application/json",
             "responseSchema": {
                 "type": "OBJECT",
@@ -225,7 +248,7 @@ def _groq_request_body(model: str, prompt: str) -> dict:
             {"role": "user", "content": prompt},
         ],
         "temperature": 0,
-        "max_tokens": 80,
+        "max_tokens": 160,
         "response_format": {"type": "json_object"},
         "stream": False,
     }

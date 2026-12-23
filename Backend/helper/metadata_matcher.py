@@ -1,3 +1,4 @@
+import math
 import re
 from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
@@ -42,6 +43,27 @@ PART_MARKERS = {"part", "pt", "chapter", "chap", "vol", "volume", "season"}
 AUDIO_WORDS = {"ddp", "dd", "aac", "atmos", "dts", "truehd"}
 
 
+LANGUAGE_CODE_ALIASES = {
+    "malayalam": "ml", "malay": "ms", "tamil": "ta", "hindi": "hi",
+    "telugu": "te", "kannada": "kn", "bengali": "bn", "marathi": "mr",
+    "punjabi": "pa", "gujarati": "gu", "english": "en", "korean": "ko",
+    "japanese": "ja", "arabic": "ar", "spanish": "es", "french": "fr",
+    "german": "de", "italian": "it", "russian": "ru", "chinese": "zh",
+    "mandarin": "zh", "cantonese": "zh", "thai": "th", "indonesian": "id",
+    "turkish": "tr", "portuguese": "pt", "persian": "fa",
+}
+
+
+def extract_languages_from_title(value: str | None) -> list[str]:
+    """Extract ISO 639-1 language codes hinted in a release filename."""
+    langs: list[str] = []
+    for token in _tokenize_title(value):
+        code = LANGUAGE_CODE_ALIASES.get(token)
+        if code and code not in langs:
+            langs.append(code)
+    return langs
+
+
 @dataclass
 class MatchIntent:
     raw_title: str
@@ -53,6 +75,7 @@ class MatchIntent:
     episode: int | None = None
     season_pack: bool = False
     quality: str | None = None
+    languages: list[str] | None = None
 
 
 @dataclass
@@ -65,6 +88,10 @@ class MatchCandidate:
     tmdb_id: int | str | None = None
     popularity: float = 0.0
     raw: Any = None
+    original_language: str | None = None
+    original_title: str | None = None
+    overview: str | None = None
+    vote_count: int = 0
 
 
 @dataclass
@@ -122,7 +149,12 @@ def enrich_candidate_identity(
                 continue
             if not _titles_equivalent(selected_title, candidate_title):
                 continue
-        if selected.year and candidate.year and abs(int(selected.year) - int(candidate.year)) > 1:
+        if selected.year and candidate.year and int(selected.year) != int(candidate.year):
+            continue
+        if selected.tmdb_id and candidate.tmdb_id and str(selected.tmdb_id) != str(candidate.tmdb_id):
+            continue
+        raw_tmdb = candidate.raw.get("moviedb_id") if isinstance(candidate.raw, dict) else None
+        if selected.tmdb_id and raw_tmdb and str(selected.tmdb_id) != str(raw_tmdb):
             continue
         if selected.year and not candidate.year and selected_title in GENERIC_TITLES:
             continue
@@ -363,6 +395,10 @@ def _candidate_public(candidate: MatchCandidate, score: float, title_score: floa
         "media_type": candidate.media_type,
         "imdb_id": candidate.imdb_id,
         "tmdb_id": candidate.tmdb_id,
+        "original_language": candidate.original_language,
+        "original_title": candidate.original_title,
+        "overview": (candidate.overview or "")[:200] if candidate.overview else None,
+        "vote_count": int(candidate.vote_count or 0),
         "score": round(score, 2),
         "title_score": round(title_score, 2),
         "reason": reason,
@@ -370,10 +406,10 @@ def _candidate_public(candidate: MatchCandidate, score: float, title_score: floa
 
 
 def _same_identity(left: MatchCandidate, right: MatchCandidate) -> bool:
-    if left.imdb_id and right.imdb_id and left.imdb_id == right.imdb_id:
-        return True
-    if left.tmdb_id and right.tmdb_id and str(left.tmdb_id) == str(right.tmdb_id):
-        return True
+    if left.imdb_id and right.imdb_id:
+        return left.imdb_id == right.imdb_id
+    if left.tmdb_id and right.tmdb_id:
+        return str(left.tmdb_id) == str(right.tmdb_id)
     return (
         left.media_type == right.media_type
         and normalize_title(left.title) == normalize_title(right.title)
@@ -381,9 +417,21 @@ def _same_identity(left: MatchCandidate, right: MatchCandidate) -> bool:
     )
 
 
+def _language_score(intent_langs: list[str] | None, candidate_lang: str | None) -> float:
+    if not intent_langs or not candidate_lang:
+        return 0.0
+    cand_lang = candidate_lang.strip().lower()
+    if cand_lang in intent_langs:
+        return 16.0
+    if any(lang != "en" for lang in intent_langs):
+        return -8.0
+    return 0.0
+
+
 def choose_best_candidate(intent: MatchIntent, candidates: list[MatchCandidate]) -> MatchDecision:
     scored: list[tuple[float, float, str | None, MatchCandidate]] = []
     rejected_reason = "metadata_no_candidates"
+    intent_langs = [lang.strip().lower() for lang in (intent.languages or []) if lang]
 
     for candidate in candidates:
         reason = None
@@ -400,7 +448,9 @@ def choose_best_candidate(intent: MatchIntent, candidates: list[MatchCandidate])
         if intent_numbers and candidate_numbers and intent_numbers != candidate_numbers:
             reason = "metadata_sequel_mismatch"
 
-        score = title_score + year_bonus + min(float(candidate.popularity or 0.0), 20.0) / 20.0
+        vote_bonus = min(math.log1p(max(0, int(candidate.vote_count or 0))), 6.0)
+        lang_bonus = _language_score(intent_langs, candidate.original_language)
+        score = title_score + year_bonus + lang_bonus + vote_bonus + min(float(candidate.popularity or 0.0), 20.0) / 20.0
         if intent_numbers and candidate_numbers and intent_numbers == candidate_numbers:
             score += 8.0
         elif intent_numbers and not candidate_numbers:
@@ -417,9 +467,11 @@ def choose_best_candidate(intent: MatchIntent, candidates: list[MatchCandidate])
 
     top_score, top_title_score, top_reason, top = scored[0]
     second_score = -999.0
+    second_candidate = None
     for score, _, _, candidate in scored[1:]:
         if not _same_identity(top, candidate):
             second_score = score
+            second_candidate = candidate
             break
     margin = top_score - second_score
     generic = is_generic_title(intent.clean_title)
@@ -442,6 +494,14 @@ def choose_best_candidate(intent: MatchIntent, candidates: list[MatchCandidate])
     if not weak_reason and top_title_score < min_title:
         weak_reason = "metadata_title_mismatch"
     if not weak_reason and second_score > -999.0 and margin < min_margin:
+        weak_reason = "metadata_ambiguous_match"
+    if (
+        not weak_reason
+        and second_candidate is not None
+        and normalize_title(second_candidate.title) == normalize_title(top.title)
+        and second_candidate.year == top.year
+        and margin < 16.0
+    ):
         weak_reason = "metadata_ambiguous_match"
 
     if weak_reason:

@@ -1,4 +1,5 @@
 import asyncio
+import json
 import time
 import unittest
 from unittest.mock import patch
@@ -177,6 +178,51 @@ class GeminiMatcherTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(result.extra["rerank_used"])
         self.assertEqual(result.extra["rerank_provider"], "groq")
+
+    def test_prompt_includes_languages_and_candidate_disambiguation_fields(self):
+        intent = MatchIntent(
+            raw_title="The.Priest.2021.Malayalam.1080p.mkv",
+            clean_title="the priest",
+            year=2021,
+            media_type="movie",
+            title_variants=["the priest"],
+            languages=["malayalam"],
+        )
+        long_overview = "A" * 220
+        candidates = [
+            {
+                "source": "tmdb",
+                "title": "The Priest",
+                "original_title": "The Priest",
+                "year": 2021,
+                "media_type": "movie",
+                "original_language": "ml",
+                "vote_count": 42,
+                "overview": long_overview,
+                "tmdb_id": 111,
+                "score": 100.0,
+            }
+        ]
+        prompt_data = json.loads(gemini_matcher._prompt(intent, candidates))
+        self.assertEqual(prompt_data["file"]["languages"], ["malayalam"])
+        candidate = prompt_data["candidates"][0]
+        self.assertEqual(candidate["original_title"], "The Priest")
+        self.assertEqual(candidate["original_language"], "ml")
+        self.assertEqual(candidate["vote_count"], 42)
+        self.assertEqual(candidate["overview"], "A" * 180)
+
+    def test_should_use_gemini_triggers_on_homonym_collision_with_large_margin(self):
+        decision = MatchDecision(
+            True,
+            MatchCandidate("tmdb", "The Priest", 2021, "movie", tmdb_id=101),
+            115.0,
+            "accepted_low_confidence:metadata_ambiguous_match",
+            [
+                {"source": "tmdb", "title": "The Priest", "year": 2021, "media_type": "movie", "tmdb_id": 101, "score": 115.0},
+                {"source": "tmdb", "title": "The Priest", "year": 2021, "media_type": "movie", "tmdb_id": 202, "score": 90.0},
+            ],
+        )
+        self.assertTrue(gemini_matcher.should_use_gemini(decision))
 
 
 if __name__ == "__main__":
