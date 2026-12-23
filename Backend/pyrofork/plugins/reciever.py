@@ -1,4 +1,4 @@
-from asyncio import Queue, Lock, create_task, sleep as asleep
+from asyncio import Queue, Lock, create_task, sleep as asleep, to_thread
 from html import escape
 import struct
 from time import monotonic
@@ -574,6 +574,7 @@ async def _enqueue_ingest_job(message: Message, job: dict) -> None:
         "queue_position": position,
         "status_chat_id": status_chat_id,
         "status_msg_id": status_msg_id,
+        "message": message,
         "_last_status_text": _format_queue_status("queued", title, position=position) if status_msg_id else None,
         "_last_status_at": monotonic() if status_msg_id else 0,
     })
@@ -737,7 +738,16 @@ async def _process_ingest_job(job: dict) -> None:
         announce_new_media(metadata_info)
         if job.get("source_type") == "telegram" and job.get("channel") and job.get("msg_id"):
             from Backend.pyrofork.bot import StreamBot as _stamp_client
-            create_task(stamp_caption_by_ref(_stamp_client, job["channel"], job["msg_id"], metadata_info))
+            _stamp_msg = job.pop("message", None)
+            create_task(
+                stamp_caption_by_ref(
+                    _stamp_client,
+                    job["channel"],
+                    job["msg_id"],
+                    metadata_info,
+                    message=_stamp_msg,
+                )
+            )
             # Ingest-time prewarm: fetch the head + tail + container index so
             # the FIRST viewer of this upload gets an instant start (same
             # machinery the quality-picker prebuffer uses).
@@ -1332,14 +1342,14 @@ async def _queue_torrent_item(message: Message, item: TorrentItem, override_id: 
     return True
 
 
-def _youtube_title(video_id: str, text: str) -> str:
+async def _youtube_title(video_id: str, text: str) -> str:
     """Matcher title intent for a YouTube link: cleaned caption first,
     YouTube oEmbed title as fallback."""
     cleaned = remove_urls(strip_youtube_urls(text or "")).strip()
     if cleaned:
         return cleaned
     try:
-        oembed = fetch_youtube_oembed(video_id)
+        oembed = await to_thread(fetch_youtube_oembed, video_id)
         if oembed and oembed.get("title"):
             return str(oembed["title"])
     except Exception as e:
@@ -1350,7 +1360,7 @@ def _youtube_title(video_id: str, text: str) -> str:
 async def _queue_youtube_item(message: Message, video_id: str, override_id: str | None) -> bool:
     msg_id = message.id
     raw_text = _message_text(message)
-    title = _youtube_title(video_id, raw_text)
+    title = await _youtube_title(video_id, raw_text)
     if not title:
         return False
 

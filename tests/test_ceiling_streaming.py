@@ -43,6 +43,7 @@ class SpillExtentPersistenceTests(unittest.IsolatedAsyncioTestCase):
     async def test_extent_sidecar_survives_restart_and_covers_range(self):
         await spill_cache._handle_write((-1001, 77, "uid-persist", 0, b"A" * 1024))
         await spill_cache._handle_write((-1001, 77, "uid-persist", 1024, b"B" * 1024))
+        await spill_cache.flush_extents()
 
         range_path = spill_cache._range_abspath(-1001, 77, "uid-persist")
         sidecar = spill_cache._extents_sidecar_path(range_path)

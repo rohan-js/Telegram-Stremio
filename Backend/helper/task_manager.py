@@ -1,5 +1,5 @@
 from asyncio import sleep
-from pyrogram.errors import FloodWait
+from pyrogram.errors import FloodWait, MessageIdInvalid
 from Backend.logger import LOGGER
 from Backend.pyrofork.bot import Helper
 
@@ -11,6 +11,8 @@ async def edit_message(chat_id: int, msg_id: int, new_caption: str):
             caption=new_caption
         )
         await sleep(2)
+    except MessageIdInvalid:
+        LOGGER.debug(f"Message {msg_id} in {chat_id} cannot be edited (MessageIdInvalid).")
     except FloodWait as e:
         LOGGER.warning(f"FloodWait for {e.value} seconds while editing message {msg_id} in {chat_id}")
         await sleep(e.value)

@@ -154,43 +154,50 @@ async def _fill_first_cache_head(
             return
         dest = _sr("first_cache_abspath", first_cache_abspath)(chat_id, msg_id, unique_id)
         avail_fn = _sr("get_first_cache_available_bytes", get_first_cache_available_bytes)
-        if avail_fn(dest) >= want:
+        if await asyncio.to_thread(avail_fn, dest) >= want:
             return
         location = await streamer._get_location(fid)
         media_session = await streamer._get_media_session(fid)
-        dest.parent.mkdir(parents=True, exist_ok=True)
         tmp = dest.with_suffix(dest.suffix + ".part")
-        try:
-            if tmp.exists():
-                tmp.unlink(missing_ok=True)
-        except Exception:
-            pass
+
+        def _prepare_tmp() -> None:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                if tmp.exists():
+                    tmp.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+        await asyncio.to_thread(_prepare_tmp)
 
         written = 0
         chunk_size = 512 * 1024
         fill_deadline = time.monotonic() + _FIRST_FILL_DEADLINE_SEC
+        f = None
         try:
-            with open(str(tmp), "wb") as f:
-                while written < want:
-                    if time.monotonic() > fill_deadline:
-                        LOGGER.info(
-                            "First-cache fill deadline reached chat_id=%s msg_id=%s (%s/%s bytes)",
-                            chat_id, msg_id, written, want,
-                        )
-                        break
-                    limit = min(chunk_size, want - written)
-                    data = await streamer._fetch_file_bytes(
-                        media_session,
-                        location,
-                        offset=written,
-                        limit=limit,
+            f = await asyncio.to_thread(open, str(tmp), "wb")
+            while written < want:
+                if time.monotonic() > fill_deadline:
+                    LOGGER.info(
+                        "First-cache fill deadline reached chat_id=%s msg_id=%s (%s/%s bytes)",
+                        chat_id, msg_id, written, want,
                     )
-                    if not data:
-                        break
-                    f.write(data)
-                    written += len(data)
+                    break
+                limit = min(chunk_size, want - written)
+                data = await streamer._fetch_file_bytes(
+                    media_session,
+                    location,
+                    offset=written,
+                    limit=limit,
+                )
+                if not data:
+                    break
+                await asyncio.to_thread(f.write, data)
+                written += len(data)
+            await asyncio.to_thread(f.close)
+            f = None
             if written == want:
-                tmp.replace(dest)
+                await asyncio.to_thread(tmp.replace, dest)
                 _sr("touch_cache_file", touch_cache_file)(dest)
                 LOGGER.info(
                     "First-cache filled chat_id=%s msg_id=%s (%s bytes)",
@@ -200,15 +207,21 @@ async def _fill_first_cache_head(
             else:
                 LOGGER.debug("First-cache fill short chat_id=%s msg_id=%s (%s/%s)", chat_id, msg_id, written, want)
                 try:
-                    tmp.unlink(missing_ok=True)
+                    await asyncio.to_thread(tmp.unlink, True)
                 except Exception:
                     pass
         except Exception as exc:
             LOGGER.warning("First-cache fill failed chat_id=%s msg_id=%s: %s", chat_id, msg_id, exc)
             try:
-                tmp.unlink(missing_ok=True)
+                await asyncio.to_thread(tmp.unlink, True)
             except Exception:
                 pass
+        finally:
+            if f is not None:
+                try:
+                    await asyncio.to_thread(f.close)
+                except Exception:
+                    pass
     except Exception as exc:
         LOGGER.debug("First-cache fill skipped chat_id=%s msg_id=%s: %s", chat_id, msg_id, exc)
     finally:
@@ -241,7 +254,7 @@ async def subtitle_handler(
     msg_id = int(decoded["msg_id"])
     bot = _sr("StreamBot", StreamBot)
     try:
-        message = await bot.get_messages(chat_id, msg_id)
+        message = await asyncio.wait_for(bot.get_messages(chat_id, msg_id), timeout=8.0)
         if not message or not (message.document or message.video):
             raise HTTPException(status_code=404, detail="Subtitle message not found")
         file_obj = message.document or message.video
@@ -449,7 +462,7 @@ async def thumb_handler(id: str):
             raise HTTPException(status_code=503, detail="No client available")
         tg_client = clients[_sr("select_best_client", select_best_client)(0)]
         try:
-            message = await tg_client.get_messages(chat_id, msg_id)
+            message = await asyncio.wait_for(tg_client.get_messages(chat_id, msg_id), timeout=8.0)
             media = getattr(message, "video", None) or getattr(message, "document", None)
             thumbs = getattr(media, "thumbs", None) if media else None
             if not thumbs:

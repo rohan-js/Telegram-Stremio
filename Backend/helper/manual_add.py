@@ -9,6 +9,19 @@ from Backend.logger import LOGGER
 
 _PRIVATE_LINK = re.compile(r"t\.me/c/(\d+)(?:/\d+)*/(\d+)")
 _PUBLIC_LINK = re.compile(r"t\.me/([A-Za-z][\w]{3,})/(?:\d+/)?(\d+)")
+_FORWARD_ATTRS = (
+    "forward_date",
+    "forward_from",
+    "forward_from_chat",
+    "forward_origin",
+    "forward_sender_name",
+)
+
+
+def _is_editable_channel_message(message) -> bool:
+    if not message or getattr(message, "empty", False):
+        return False
+    return not any(getattr(message, attr, None) for attr in _FORWARD_ATTRS)
 
 
 def parse_telegram_link(url: str) -> Tuple[Optional[object], Optional[int]]:
@@ -100,7 +113,11 @@ async def edit_message(chat_id, message_id, new_caption: str) -> None:
 
 
 async def stamp_caption_with_id(message, metadata_info: dict) -> bool:
+    from pyrogram.errors import MessageIdInvalid
+
     try:
+        if not _is_editable_channel_message(message):
+            return False
         media = message.video or message.document
         base = (getattr(message, "caption", None) or getattr(media, "file_name", None) or "")
         new_caption = caption_with_id(base, metadata_info)
@@ -109,18 +126,27 @@ async def stamp_caption_with_id(message, metadata_info: dict) -> bool:
 
         await edit_message(message.chat.id, message.id, new_caption)
         return True
+    except MessageIdInvalid:
+        LOGGER.debug(f"[Caption] Message {getattr(message, 'id', '?')} cannot be edited (MessageIdInvalid).")
+        return False
     except Exception as e:
         LOGGER.warning(f"[Caption] Could not stamp id on message {getattr(message, 'id', '?')}: {e}")
         return False
 
 
-async def stamp_caption_by_ref(client, chat_id, msg_id, metadata_info: dict) -> bool:
+async def stamp_caption_by_ref(client, chat_id, msg_id, metadata_info: dict, message=None) -> bool:
+    from pyrogram.errors import MessageIdInvalid
+
     try:
-        chat_ref = int(f"-100{str(chat_id).replace('-100', '')}")
-        message = await client.get_messages(chat_ref, int(msg_id))
-        if not message or getattr(message, "empty", False):
+        if message is None:
+            chat_ref = int(f"-100{str(chat_id).replace('-100', '')}")
+            message = await client.get_messages(chat_ref, int(msg_id))
+        if not _is_editable_channel_message(message):
             return False
         return await stamp_caption_with_id(message, metadata_info)
+    except MessageIdInvalid:
+        LOGGER.debug(f"[Caption] Message {msg_id} cannot be edited (MessageIdInvalid).")
+        return False
     except Exception as e:
         LOGGER.warning(f"[Caption] Could not stamp id on message {msg_id}: {e}")
         return False

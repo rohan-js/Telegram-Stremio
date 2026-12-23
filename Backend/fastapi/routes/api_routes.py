@@ -5,10 +5,16 @@ import random
 import re
 import secrets
 import shutil
+import sys
 from datetime import datetime
 from typing import Optional
 from fastapi import Request, Query, HTTPException, Response
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
+try:
+    import orjson  # noqa: F401
+    from fastapi.responses import ORJSONResponse as _JSONResponse
+except ImportError:
+    _JSONResponse = JSONResponse
 import Backend.pyrofork.bot as botmod
 from pyrogram.errors import FloodWait
 from pyrogram.enums.chat_member_status import ChatMemberStatus
@@ -439,10 +445,7 @@ async def get_health_api(force: bool = False) -> dict:
 
 
 def _perform_restart():
-    uv = shutil.which("uv")
-    if not uv:
-        raise RuntimeError("uv executable not found; cannot restart the server.")
-    os.execl(uv, uv, "run", "-m", "Backend")
+    os.execl(sys.executable, sys.executable, "-m", "Backend")
 
 
 async def restart_app_api():
@@ -476,15 +479,15 @@ async def get_wrapped_api(token: str):
     stats = await db.get_wrapped_stats(token)
     if not stats:
         raise HTTPException(status_code=404, detail="No data")
-    return JSONResponse(stats)
+    return _JSONResponse(stats)
 
 
 async def get_admin_logs_api(max_bytes: int = 200_000) -> dict:
-    return read_recent_logs(max_bytes=max_bytes)
+    return await asyncio.to_thread(read_recent_logs, max_bytes=max_bytes)
 
 
 async def download_admin_logs_api(max_bytes: int = 500_000):
-    data = read_recent_logs(max_bytes=max_bytes)
+    data = await asyncio.to_thread(read_recent_logs, max_bytes=max_bytes)
     return PlainTextResponse(
         data.get("text") or "",
         headers={"Content-Disposition": "attachment; filename=telegram-stremio-redacted.log"},
@@ -548,7 +551,7 @@ async def get_tv_nfo_api(imdb_id: str, season: Optional[int] = None, episode: Op
 
 
 async def export_config_api():
-    return JSONResponse(
+    return _JSONResponse(
         await export_config(),
         headers={"Content-Disposition": "attachment; filename=telegram-stremio-config-backup.json"},
     )

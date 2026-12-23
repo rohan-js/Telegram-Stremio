@@ -1,6 +1,6 @@
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse
-from fastapi.templating import Jinja2Templates
+from Backend.fastapi.routes.template_routes import create_templates
 
 from Backend.config import Telegram
 from Backend.helper.nuvio import (
@@ -13,7 +13,7 @@ from Backend.helper.nuvio import (
 
 
 router = APIRouter(prefix="/nuvio", tags=["Nuvio"])
-templates = Jinja2Templates(directory="Backend/fastapi/templates")
+templates = create_templates()
 NUVIO_DESKTOP_RELEASES_URL = "https://github.com/NuvioMedia/NuvioDesktop/releases/latest"
 
 

@@ -199,7 +199,7 @@ async def stream_handler(
         if Userbot is None:
             raise HTTPException(status_code=503, detail="Global Search userbot is not configured")
         chat_id = int(decoded["chat_id"])
-        message = await Userbot.get_messages(chat_id, int(msg_id))
+        message = await asyncio.wait_for(Userbot.get_messages(chat_id, int(msg_id)), timeout=8.0)
         source_type = "global_search"
         forced_client_index = USERBOT_CLIENT_INDEX
         file = message.video or message.document
@@ -215,7 +215,7 @@ async def stream_handler(
         source_type = "telegram"
         forced_client_index = None
         base_streamer = get_streamer(0)
-        file_id = await base_streamer.get_file_properties(chat_id=chat_id, message_id=int(msg_id))
+        file_id = await asyncio.wait_for(base_streamer.get_file_properties(chat_id=chat_id, message_id=int(msg_id)), timeout=8.0)
         secure_hash = getattr(file_id, "unique_id", "")[:6]
         target_dc = getattr(file_id, "dc_id", None)
 
@@ -400,7 +400,7 @@ async def media_streamer(
     base_streamer = get_streamer(base_index)
 
     # Fetch one FileId first so we can parse Range and validate the media.
-    file_id = await base_streamer.get_file_properties(chat_id=chat_id, message_id=msg_id)
+    file_id = await asyncio.wait_for(base_streamer.get_file_properties(chat_id=chat_id, message_id=msg_id), timeout=8.0)
 
     if secure_hash != "SKIP_HASH_CHECK":  # Don't check this it is for my Webdav
         if file_id.unique_id[:6] != secure_hash:
@@ -423,42 +423,8 @@ async def media_streamer(
         file_name = f"{file_name}.{mime_type.split('/')[1]}"
 
     # ------------------------------------------------------------------
-    # Runway bitrate guard — if the file's bitrate outruns the best known
-    # feed speed for its DC, boost the first-MB head fill (30s runway) so
-    # playback gets a buffer cushion instead of a minute-3 stall. Needs a
-    # parsed container index (built at picker time / first open).
-    # ------------------------------------------------------------------
-    starved_bitrate = False
-    head_fill_bytes: Optional[int] = None
-    bitrate_bps: Optional[float] = None
-    try:
-        runway_on = bool(getattr(Telegram, "RUNWAY_PREFETCH_ENABLED", True))
-        hint_on = bool(getattr(Telegram, "STREAM_BITRATE_HINT_ENABLED", False))
-        if (runway_on or hint_on) and chat_id and msg_id:
-            _idx = await media_index.get_media_index(chat_id, msg_id)
-            _dur = float(_idx.duration_sec) if (_idx is not None and _idx.duration_sec) else None
-            if _dur is None:
-                _dur = await media_index.get_persisted_duration_sec(chat_id, msg_id)
-            if _dur and _dur > 0:
-                bitrate_bps = float(file_size) / float(_dur)
-                if runway_on:
-                    _feed_cap = _dc_feed_capacity_bps(int(target_dc or real_dc or 0))
-                    if _feed_cap and bitrate_bps * 1.3 > _feed_cap:
-                        starved_bitrate = True
-                        _boost_mb = min(
-                            float(getattr(Telegram, "RUNWAY_HEAD_BOOST_MAX_MB", 60) or 60),
-                            max(first_cache_bytes() / 1048576.0, (bitrate_bps * 30.0) / 1048576.0),
-                        )
-                        head_fill_bytes = int(_boost_mb * 1024 * 1024)
-                        LOGGER.info(
-                            "Runway guard: starved bitrate %.2f MB/s vs feed cap %.2f MB/s — head boost to %.0f MB",
-                            bitrate_bps / 1048576.0, _feed_cap / 1048576.0, _boost_mb,
-                        )
-    except Exception as exc:
-        LOGGER.debug("Runway guard skipped: %s", exc)
-
-    # ------------------------------------------------------------------
     # Tail cache hit path (instant MKV Cues / MP4 Moov for ExoPlayer)
+    # Checked BEFORE media_index DB/cache lookup so fast RAM hits never stall.
     # ------------------------------------------------------------------
     if bool(getattr(Telegram, "TELEGRAM_TAIL_CACHE_ENABLED", True)) and file_size > 524288 and chat_id and msg_id:
         tail_cache_kb = max(64, int(getattr(Telegram, "TELEGRAM_TAIL_CACHE_SIZE_KB", 256) or 256))
@@ -506,6 +472,41 @@ async def media_streamer(
                         "Access-Control-Expose-Headers": "Content-Range, Content-Length, Accept-Ranges",
                     },
                 )
+
+    # ------------------------------------------------------------------
+    # Runway bitrate guard — if the file's bitrate outruns the best known
+    # feed speed for its DC, boost the first-MB head fill (30s runway) so
+    # playback gets a buffer cushion instead of a minute-3 stall. Needs a
+    # parsed container index (built at picker time / first open).
+    # ------------------------------------------------------------------
+    starved_bitrate = False
+    head_fill_bytes: Optional[int] = None
+    bitrate_bps: Optional[float] = None
+    try:
+        runway_on = bool(getattr(Telegram, "RUNWAY_PREFETCH_ENABLED", True))
+        hint_on = bool(getattr(Telegram, "STREAM_BITRATE_HINT_ENABLED", False))
+        if (runway_on or hint_on) and chat_id and msg_id:
+            _idx = await media_index.get_media_index(chat_id, msg_id)
+            _dur = float(_idx.duration_sec) if (_idx is not None and _idx.duration_sec) else None
+            if _dur is None:
+                _dur = await media_index.get_persisted_duration_sec(chat_id, msg_id)
+            if _dur and _dur > 0:
+                bitrate_bps = float(file_size) / float(_dur)
+                if runway_on:
+                    _feed_cap = _dc_feed_capacity_bps(int(target_dc or real_dc or 0))
+                    if _feed_cap and bitrate_bps * 1.3 > _feed_cap:
+                        starved_bitrate = True
+                        _boost_mb = min(
+                            float(getattr(Telegram, "RUNWAY_HEAD_BOOST_MAX_MB", 60) or 60),
+                            max(first_cache_bytes() / 1048576.0, (bitrate_bps * 30.0) / 1048576.0),
+                        )
+                        head_fill_bytes = int(_boost_mb * 1024 * 1024)
+                        LOGGER.info(
+                            "Runway guard: starved bitrate %.2f MB/s vs feed cap %.2f MB/s — head boost to %.0f MB",
+                            bitrate_bps / 1048576.0, _feed_cap / 1048576.0, _boost_mb,
+                        )
+    except Exception as exc:
+        LOGGER.debug("Runway guard skipped: %s", exc)
 
     # ------------------------------------------------------------------
     # First-MB Disk Cache hit path (Tier 2 fast-start from NVMe disk)
@@ -918,7 +919,7 @@ async def media_streamer(
         async def _get_extra_file_id(ec_idx: int):
             ec_streamer = get_streamer(ec_idx)
             try:
-                ec_fid = await ec_streamer.get_file_properties(chat_id=chat_id, message_id=msg_id)
+                ec_fid = await asyncio.wait_for(ec_streamer.get_file_properties(chat_id=chat_id, message_id=msg_id), timeout=8.0)
                 return (ec_idx, ec_streamer, ec_fid)
             except Exception as e:
                 LOGGER.debug("Extra client %s file_id fetch failed: %s", ec_idx, e)
@@ -1009,7 +1010,7 @@ async def get_stream_stats():
     now = time.time()
 
     PRUNE_SECONDS = 3
-    INACTIVE_TIMEOUT = 15  # 15 sec no data = inactive
+    INACTIVE_TIMEOUT = 25  # 25 sec no data = inactive
 
     for sid, info in list(ACTIVE_STREAMS.items()):
         status = info.get("status", "active")

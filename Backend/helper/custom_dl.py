@@ -41,6 +41,94 @@ STALE_STREAM_IDLE = 180
 _STALE_CLEANER_STARTED = False
 
 
+_client_reconnect_locks: Dict[int, asyncio.Lock] = {}
+_client_reconnect_last_ts: Dict[int, float] = {}
+_RECONNECT_MIN_INTERVAL_SEC = 15.0
+
+
+def _is_client_healthy(client: Any) -> bool:
+    """Return True if a PyroFork client is connected, initialized, and has active workers."""
+    if client is None:
+        return False
+    if not getattr(client, "is_connected", False):
+        return False
+    if not getattr(client, "is_initialized", True):
+        return False
+    if not getattr(client, "no_updates", False):
+        dispatcher = getattr(client, "dispatcher", None)
+        if dispatcher is not None and not getattr(dispatcher, "is_started", True):
+            return False
+    return True
+
+
+def _get_mem_available_mb() -> Optional[int]:
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(int(line.split()[1]) / 1024)
+    except Exception:
+        return None
+    return None
+
+
+async def _reconnect_client(client_index: int, client: Any) -> bool:
+    """Locked, backed-off reconnect for a disconnected or NoWorkersRunning client."""
+    if client is None:
+        return False
+    idx = int(client_index)
+    lock = _client_reconnect_locks.get(idx)
+    if lock is None:
+        lock = asyncio.Lock()
+        _client_reconnect_locks[idx] = lock
+    if lock.locked():
+        return False
+
+    now = time.monotonic()
+    last_ts = _client_reconnect_last_ts.get(idx, 0.0)
+    if (now - last_ts) < _RECONNECT_MIN_INTERVAL_SEC:
+        return False
+
+    async with lock:
+        now = time.monotonic()
+        last_ts = _client_reconnect_last_ts.get(idx, 0.0)
+        if (now - last_ts) < _RECONNECT_MIN_INTERVAL_SEC:
+            return False
+        _client_reconnect_last_ts[idx] = now
+
+        LOGGER.info("Self-healing reconnect starting for client=%s", idx)
+        try:
+            stop_fn = getattr(client, "stop", None)
+            if callable(stop_fn):
+                try:
+                    await stop_fn()
+                except Exception as stop_exc:
+                    LOGGER.debug("Client %s stop during reconnect ignored: %s", idx, stop_exc)
+
+            media_sessions = getattr(client, "media_sessions", None)
+            if isinstance(media_sessions, dict):
+                for dc_id, sess in list(media_sessions.items()):
+                    media_sessions.pop(dc_id, None)
+                    try:
+                        await sess.stop()
+                    except Exception:
+                        pass
+
+            start_fn = getattr(client, "start", None)
+            if callable(start_fn):
+                await start_fn()
+
+            streamer = ByteStreamer._instances.get(idx)
+            if streamer is not None:
+                await streamer._prewarm_sessions()
+
+            LOGGER.info("Self-healing reconnect succeeded for client=%s", idx)
+            return True
+        except Exception as exc:
+            LOGGER.warning("Self-healing reconnect failed for client=%s: %s", idx, exc)
+            return False
+
+
 async def _cleanup_stale_streams():
     """Reap ghost stream entries (crashed producers, vanished viewers) that
     the poll-based prune can miss: idle too long, or zero bytes for 60s.
@@ -126,6 +214,13 @@ def _ensure_file_refs_loaded() -> None:
         LOGGER.debug("Failed to load file_refs.json: %s", exc)
 
 
+def _write_file_refs_atomic(path: Path, payload: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(".json.tmp")
+    tmp_path.write_text(payload, encoding="utf-8")
+    os.replace(tmp_path, path)
+
+
 def _flush_file_refs_now() -> None:
     global _file_ref_dirty, _file_ref_last_flush_ts, _file_ref_flush_handle
     _file_ref_flush_handle = None
@@ -133,11 +228,23 @@ def _flush_file_refs_now() -> None:
         return
     path = _file_refs_path()
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = path.with_suffix(".json.tmp")
         payload = json.dumps(dict(_file_ref_store), separators=(",", ":"))
-        tmp_path.write_text(payload, encoding="utf-8")
-        os.replace(tmp_path, path)
+        _write_file_refs_atomic(path, payload)
+        _file_ref_dirty = False
+        _file_ref_last_flush_ts = time.monotonic()
+    except Exception as exc:
+        LOGGER.debug("Failed to flush file_refs.json: %s", exc)
+
+
+async def _flush_file_refs_async() -> None:
+    global _file_ref_dirty, _file_ref_last_flush_ts, _file_ref_flush_handle
+    _file_ref_flush_handle = None
+    if not _file_ref_dirty:
+        return
+    path = _file_refs_path()
+    try:
+        payload = json.dumps(dict(_file_ref_store), separators=(",", ":"))
+        await asyncio.to_thread(_write_file_refs_atomic, path, payload)
         _file_ref_dirty = False
         _file_ref_last_flush_ts = time.monotonic()
     except Exception as exc:
@@ -148,16 +255,19 @@ def _schedule_file_refs_flush(force: bool = False) -> None:
     global _file_ref_dirty, _file_ref_flush_handle
     _file_ref_dirty = True
     now = time.monotonic()
-    if force or (now - _file_ref_last_flush_ts) >= _FILE_REF_FLUSH_INTERVAL_SEC:
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
         _flush_file_refs_now()
         return
+    if force or (now - _file_ref_last_flush_ts) >= _FILE_REF_FLUSH_INTERVAL_SEC:
+        loop.create_task(_flush_file_refs_async())
+        return
     if _file_ref_flush_handle is None:
-        try:
-            loop = asyncio.get_running_loop()
-            delay = max(0.1, _FILE_REF_FLUSH_INTERVAL_SEC - (now - _file_ref_last_flush_ts))
-            _file_ref_flush_handle = loop.call_later(delay, _flush_file_refs_now)
-        except RuntimeError:
-            _flush_file_refs_now()
+        delay = max(0.1, _FILE_REF_FLUSH_INTERVAL_SEC - (now - _file_ref_last_flush_ts))
+        _file_ref_flush_handle = loop.call_later(
+            delay, lambda: loop.create_task(_flush_file_refs_async())
+        )
 
 
 def _file_ref_key(client_idx: int, chat_id: int, msg_id: int) -> str:
@@ -624,9 +734,12 @@ async def probe_cooled_client_if_expired(
                 client_dc_cooldowns.pop((client_index, target_dc), None)
             client_failures[client_index] = 0
             dc_for_metric = target_dc or int(getattr(fid, "dc_id", 0) or 0)
-            mbps = (len(data) / (1024 * 1024)) / elapsed
-            update_client_dc_metrics(client_index, dc_for_metric, mbps, elapsed)
-            record_egress_lane_chunk(client_index, len(data), mbps, elapsed)
+            if dc_for_metric > 0:
+                key = (client_index, dc_for_metric)
+                client_dc_last_seen[key] = time.time()
+                if elapsed > 0:
+                    client_dc_ttfb_sec[key] = _ema(float(client_dc_ttfb_sec.get(key, 0.0) or 0.0), elapsed)
+            record_egress_lane_chunk(client_index, len(data), 0.0, elapsed)
             LOGGER.info(
                 "Soft recovery probe succeeded: client=%s dc=%s bytes=%s ttfb=%.3fs",
                 client_index,
@@ -700,6 +813,7 @@ def record_route_failure(
     stream_id: Optional[str] = None,
     offset: Optional[int] = None,
     attempt: Optional[int] = None,
+    client_disconnected: bool = False,
 ) -> None:
     client_index = int(client_index)
     target_dc = int(target_dc or 0)
@@ -735,7 +849,8 @@ def record_route_failure(
         # (failures reached 1533); one log+alert per incident is the signal.
         already_cooled = is_client_cooled_down(client_index, target_dc, now=now_ts)
         until = time.time() + max(30, int(getattr(Telegram, "SMART_ROUTING_COOLDOWN_SEC", 180) or 180))
-        client_cooldowns[client_index] = until
+        if client_disconnected or not target_dc:
+            client_cooldowns[client_index] = until
         if target_dc:
             client_dc_cooldowns[(client_index, target_dc)] = until
         if already_cooled:
@@ -774,11 +889,15 @@ def smart_client_score(client_index: int, target_dc: int):
     dc_ttfb = float(client_dc_ttfb_sec.get((client_index, target_dc), 0.0) or 0.0)
     global_speed = float(client_avg_mbps.get(client_index, 0.0) or 0.0)
 
+    # Use a neutral prior (1.0s) for unprobed clients so healthy unprobed bots
+    # are not starved behind slow tested clients (e.g. 2-4s TTFB).
+    effective_ttfb = dc_ttfb if dc_ttfb > 0 else 1.0
+
     return (
         cooldown_penalty,
         same_dc_penalty,
         failure_load,
-        dc_ttfb if dc_ttfb > 0 else 999.0,
+        effective_ttfb,
         -dc_speed,
         -global_speed,
         client_index,
@@ -968,8 +1087,8 @@ class ByteStreamer:
         client_sem = get_client_semaphore(self.client_index)
         global_sem = get_global_chunk_semaphore()
 
-        async with global_sem:
-            async with client_sem:
+        async with client_sem:
+            async with global_sem:
                 # cdn_supported=None → follow config + per-file blacklist; True/False
                 # forces the flag (used by the master-DC fallback in _fetch_file_bytes).
                 if bool(getattr(Telegram, "TELEGRAM_CDN_ENABLED", True)) and self._cdn_getfile_supported:
@@ -1378,6 +1497,8 @@ class ByteStreamer:
         chat_id: Optional[int] = None,
         message_id: Optional[int] = None,
         extra_clients: Optional[List] = None,
+        configured_prefetch: Optional[int] = None,
+        configured_parallelism: Optional[int] = None,
     ):
         if not stream_id:
             stream_id = secrets.token_hex(8)
@@ -1402,6 +1523,7 @@ class ByteStreamer:
             "part_count": part_count,
             "prefetch": prefetch,
             "effective_prefetch": int(prefetch),
+            "effective_parallelism": max(1, int(parallelism)),
             "runway_reason": "hold",
             "file_size": int(getattr(file_id, "file_size", 0) or 0),
             "file_offset": int(offset or 0),
@@ -1427,7 +1549,17 @@ class ByteStreamer:
         # Queue is sized to the parallelism ceiling so runway-mode can boost the
         # prefetch distance at runtime; the producer enforces the *effective*
         # prefetch limit (registry_entry["effective_prefetch"]) itself.
-        queue_maxsize = max(1, max(int(prefetch), int(parallelism)))
+        cfg_prefetch = int(
+            configured_prefetch
+            if configured_prefetch is not None
+            else getattr(Telegram, "PRE_FETCH", prefetch) or prefetch
+        )
+        cfg_parallelism = int(
+            configured_parallelism
+            if configured_parallelism is not None
+            else getattr(Telegram, "PARALLEL", parallelism) or parallelism
+        )
+        queue_maxsize = max(1, max(int(cfg_prefetch or prefetch), int(cfg_parallelism or parallelism)))
         q: asyncio.Queue = asyncio.Queue(maxsize=queue_maxsize)
         stop_event = asyncio.Event()
 
@@ -1467,14 +1599,62 @@ class ByteStreamer:
 
         session_pool = [(client_index, media_session, [location], self)]
         if extra_clients:
-            for ec_idx, ec_streamer, ec_file_id in extra_clients:
-                try:
-                    ec_session = await ec_streamer._get_media_session(ec_file_id)
-                    ec_location = await ec_streamer._get_location(ec_file_id)
-                    session_pool.append((ec_idx, ec_session, [ec_location], ec_streamer))
+            async def _setup_extra(ec_idx, ec_streamer, ec_file_id):
+                ec_session = await ec_streamer._get_media_session(ec_file_id)
+                ec_location = await ec_streamer._get_location(ec_file_id)
+                return ec_idx, ec_session, [ec_location], ec_streamer
+
+            setup_results = await asyncio.gather(
+                *[
+                    _setup_extra(ec_idx, ec_streamer, ec_file_id)
+                    for ec_idx, ec_streamer, ec_file_id in extra_clients
+                ],
+                return_exceptions=True,
+            )
+            for (ec_idx, _ec_streamer, _ec_file_id), res in zip(extra_clients, setup_results):
+                if isinstance(res, Exception):
+                    LOGGER.warning("Stream %s: extra client %s session setup failed: %s", stream_id, ec_idx, res)
+                else:
+                    session_pool.append(res)
                     LOGGER.debug("Stream %s pool: added extra client %s", stream_id, ec_idx)
-                except Exception as e:
-                    LOGGER.warning("Stream %s: extra client %s session setup failed: %s", stream_id, ec_idx, e)
+
+        async def _attach_ranked_extra_client() -> bool:
+            """Lazily attach one healthy, non-pooled extra client to session_pool."""
+            existing_ids = {int(e[0]) for e in session_pool}
+            candidates = []
+            for cand_idx, cand_client in list(multi_clients.items()):
+                c_idx = int(cand_idx)
+                if c_idx in existing_ids:
+                    continue
+                if not _is_client_healthy(cand_client):
+                    continue
+                candidates.append(c_idx)
+            if not candidates:
+                return False
+            candidates.sort(key=lambda idx: smart_client_score(idx, target_dc))
+            ec_idx = candidates[0]
+            ec_client = multi_clients.get(ec_idx)
+            ec_streamer = ByteStreamer._instances.get(ec_idx)
+            if ec_streamer is None and ec_client is not None:
+                ec_streamer = ByteStreamer(ec_client, ec_idx)
+            if ec_streamer is None:
+                return False
+            try:
+                ec_file_id = file_id
+                if chat_id is not None and message_id is not None:
+                    ec_file_id = await ec_streamer.get_file_properties(
+                        chat_id=int(chat_id),
+                        message_id=int(message_id),
+                    )
+                ec_session = await ec_streamer._get_media_session(ec_file_id)
+                ec_location = await ec_streamer._get_location(ec_file_id)
+                if all(int(e[0]) != ec_idx for e in session_pool):
+                    session_pool.append((ec_idx, ec_session, [ec_location], ec_streamer))
+                    LOGGER.debug("Stream %s ramp: lazily attached extra client %s", stream_id, ec_idx)
+                    return True
+            except Exception as exc:
+                LOGGER.debug("Stream %s ramp: extra client %s attach failed: %s", stream_id, ec_idx, exc)
+            return False
 
         async def refresh_slot_location(slot_idx: int) -> bool:
             """Re-fetch the FileId for a pool member (handles FILE_REFERENCE_EXPIRED)."""
@@ -1625,6 +1805,7 @@ class ByteStreamer:
 
                 # --- attempt the fetch with a hard timeout and anti-stall hedge racing ---
                 is_flood = False  # reset per attempt: TimeoutError branch never sets it
+                is_no_workers = False  # reset per attempt: TimeoutError branch never sets it
                 try:
                     base_timeout = float(getattr(Telegram, "SMART_ROUTING_CHUNK_TIMEOUT_SEC", 15.0) or 15.0)
                     first_timeout = float(getattr(Telegram, "SMART_ROUTING_FIRST_CHUNK_TIMEOUT_SEC", 4.0) or 4.0)
@@ -1643,9 +1824,10 @@ class ByteStreamer:
                     })
 
                     hedge_rescued_client_idx = None
+                    all_hedge_candidates = set(int(i) for i in multi_clients.keys()) | {int(e[0]) for e in session_pool}
                     hedge_enabled = (
                         bool(getattr(Telegram, "SMART_ROUTING_HEDGE_ENABLED", True))
-                        and len(session_pool) > 1
+                        and len(all_hedge_candidates) > 1
                         and tries == 0
                     )
                     if hedge_enabled:
@@ -1655,7 +1837,12 @@ class ByteStreamer:
                             hedge_max = 6
                         if hedge_max > 0 and _hedge_inflight >= hedge_max:
                             hedge_enabled = False
-                    hedge_delay = float(getattr(Telegram, "SMART_ROUTING_HEDGE_DELAY_SEC", 0.8) or 0.8)
+                    cfg_hedge_delay = float(getattr(Telegram, "SMART_ROUTING_HEDGE_DELAY_SEC", 0.8) or 0.8)
+                    clean_ewma_ttfb = float(client_dc_ttfb_sec.get((use_client_idx, target_dc), 0.0) or 0.0)
+                    if clean_ewma_ttfb > 0:
+                        hedge_delay = min(4.0, max(0.8, 2.5 * clean_ewma_ttfb))
+                    else:
+                        hedge_delay = cfg_hedge_delay
 
                     primary_task = asyncio.create_task(
                         _slot_streamer._fetch_file_bytes(
@@ -1678,69 +1865,136 @@ class ByteStreamer:
                                 timeout=hedge_delay,
                             )
                         except asyncio.TimeoutError:
-                            # Primary is taking > hedge_delay — launch hedged race on another helper bot!
-                            hedge_slot = (slot + 1) % len(session_pool)
-                            hedge_client_idx, hedge_session, hedge_loc_box, hedge_streamer = session_pool[hedge_slot]
-                            hedge_location = hedge_loc_box[0]
-
-                            remember_route_attempt({
-                                "event": "hedge_race_started",
-                                "seq": seq_idx,
-                                "offset": off,
-                                "primary_client": use_client_idx,
-                                "hedge_client": hedge_client_idx,
-                                "delay_sec": hedge_delay,
-                                "target_dc": target_dc,
-                            })
-
-                            hedge_task = asyncio.create_task(
-                                hedge_streamer._fetch_file_bytes(
-                                    media_session=hedge_session,
-                                    location=hedge_location,
-                                    offset=off,
-                                    limit=chunk_size,
-                                    route_event=remember_route_attempt,
-                                    stream_stats=registry_entry,
+                            # Dynamically pick best backup client across multi_clients/session_pool:
+                            # prefer healthy, non-cooled, different egress lane, lowest work_loads, best score.
+                            primary_lane = _get_client_egress_lane(use_client_idx)
+                            pool_by_idx = {int(e[0]): e for e in session_pool}
+                            ranked_backups = []
+                            for cand_idx in all_hedge_candidates:
+                                if cand_idx == int(use_client_idx):
+                                    continue
+                                cand_entry = pool_by_idx.get(cand_idx)
+                                cand_client = multi_clients.get(cand_idx) or (
+                                    cand_entry[3].client if cand_entry is not None else None
                                 )
-                            )
-                            _increment_hedge_inflight()
-                            hedge_task.add_done_callback(_release_hedge_slot)
+                                if cand_client is not None and not _is_client_healthy(cand_client):
+                                    continue
+                                is_cooled = is_client_cooled_down(cand_idx, target_dc)
+                                same_lane = _get_client_egress_lane(cand_idx) == primary_lane
+                                ranked_backups.append((
+                                    1 if is_cooled else 0,
+                                    1 if same_lane else 0,
+                                    work_loads.get(cand_idx, 0),
+                                    smart_client_score(cand_idx, target_dc),
+                                    cand_idx,
+                                ))
+                            ranked_backups.sort()
 
-                            remaining_timeout = max(0.5, timeout - hedge_delay)
-                            done, pending = await asyncio.wait(
-                                [primary_task, hedge_task],
-                                timeout=remaining_timeout,
-                                return_when=asyncio.FIRST_COMPLETED,
-                            )
+                            hedge_choice = None
+                            for _c_pen, _l_pen, _wl, _score, cand_idx in ranked_backups:
+                                cand_entry = pool_by_idx.get(cand_idx)
+                                if cand_entry is not None:
+                                    hedge_choice = (cand_entry[0], cand_entry[1], cand_entry[2][0], cand_entry[3])
+                                    break
+                                cand_client = multi_clients.get(cand_idx)
+                                if cand_client is None:
+                                    continue
+                                h_streamer = ByteStreamer._instances.get(cand_idx) or ByteStreamer(cand_client, cand_idx)
+                                try:
+                                    h_fid = file_id
+                                    if chat_id is not None and message_id is not None:
+                                        h_fid = await h_streamer.get_file_properties(
+                                            chat_id=int(chat_id),
+                                            message_id=int(message_id),
+                                        )
+                                    h_session = await h_streamer._get_media_session(h_fid)
+                                    h_location = await h_streamer._get_location(h_fid)
+                                    hedge_choice = (cand_idx, h_session, h_location, h_streamer)
+                                    break
+                                except Exception:
+                                    continue
 
-                            for p in pending:
-                                p.cancel()
-
-                            if not done:
-                                raise asyncio.TimeoutError()
-
-                            winner_task = next(iter(done))
-                            try:
-                                chunk_bytes = winner_task.result()
-                            except Exception:
-                                other_task = primary_task if winner_task is hedge_task else hedge_task
-                                if other_task in done:
-                                    chunk_bytes = other_task.result()
-                                else:
-                                    raise
-
-                            if winner_task is hedge_task:
-                                actual_client_idx = hedge_client_idx
-                                hedge_rescued_client_idx = use_client_idx
-                                registry_entry["hedge_rescues"] = int(registry_entry.get("hedge_rescues", 0) or 0) + 1
+                            if hedge_choice is None:
+                                chunk_bytes = await asyncio.wait_for(
+                                    primary_task,
+                                    timeout=max(0.5, timeout - hedge_delay),
+                                )
+                            else:
+                                hedge_client_idx, hedge_session, hedge_location, hedge_streamer = hedge_choice
                                 remember_route_attempt({
-                                    "event": "hedge_race_won",
+                                    "event": "hedge_race_started",
                                     "seq": seq_idx,
                                     "offset": off,
                                     "primary_client": use_client_idx,
-                                    "winner_client": hedge_client_idx,
+                                    "hedge_client": hedge_client_idx,
+                                    "delay_sec": hedge_delay,
                                     "target_dc": target_dc,
                                 })
+
+                                hedge_task = asyncio.create_task(
+                                    hedge_streamer._fetch_file_bytes(
+                                        media_session=hedge_session,
+                                        location=hedge_location,
+                                        offset=off,
+                                        limit=chunk_size,
+                                        route_event=remember_route_attempt,
+                                        stream_stats=registry_entry,
+                                    )
+                                )
+                                _increment_hedge_inflight()
+                                hedge_task.add_done_callback(_release_hedge_slot)
+
+                                remaining_timeout = max(0.5, timeout - hedge_delay)
+                                deadline = time.monotonic() + remaining_timeout
+                                pending = {primary_task, hedge_task}
+                                winner_task = None
+                                last_exc = None
+                                while pending:
+                                    wait_left = deadline - time.monotonic()
+                                    if wait_left <= 0:
+                                        break
+                                    done, pending = await asyncio.wait(
+                                        pending,
+                                        timeout=wait_left,
+                                        return_when=asyncio.FIRST_COMPLETED,
+                                    )
+                                    if not done:
+                                        break
+                                    for t in done:
+                                        try:
+                                            res = t.result()
+                                        except Exception as exc:
+                                            last_exc = exc
+                                            continue
+                                        if res is not None and res != b"":
+                                            winner_task = t
+                                            chunk_bytes = res
+                                            break
+                                    if winner_task is not None:
+                                        break
+
+                                for p in pending:
+                                    p.cancel()
+
+                                if winner_task is None:
+                                    if last_exc is not None:
+                                        raise last_exc
+                                    if pending:
+                                        raise asyncio.TimeoutError()
+                                    chunk_bytes = b""
+
+                                if winner_task is hedge_task:
+                                    actual_client_idx = hedge_client_idx
+                                    hedge_rescued_client_idx = use_client_idx
+                                    registry_entry["hedge_rescues"] = int(registry_entry.get("hedge_rescues", 0) or 0) + 1
+                                    remember_route_attempt({
+                                        "event": "hedge_race_won",
+                                        "seq": seq_idx,
+                                        "offset": off,
+                                        "primary_client": use_client_idx,
+                                        "winner_client": hedge_client_idx,
+                                        "target_dc": target_dc,
+                                    })
                     else:
                         chunk_bytes = await asyncio.wait_for(primary_task, timeout=timeout)
 
@@ -1806,6 +2060,7 @@ class ByteStreamer:
                 except Exception as e:
                     tries += 1
                     err_str = str(getattr(e, "args", e) or e)
+                    is_no_workers = type(e).__name__ == "NoWorkersRunning" or "NoWorkersRunning" in err_str
                     is_flood = isinstance(e, FloodWait) or "FLOOD_WAIT" in err_str
                     if is_flood:
                         wait_sec = getattr(e, "value", getattr(e, "x", 30))
@@ -1817,6 +2072,20 @@ class ByteStreamer:
                         except Exception:
                             wait_sec = 30
                         record_client_floodwait(use_client_idx, target_dc, int(wait_sec))
+                    elif is_no_workers:
+                        record_route_failure(
+                            use_client_idx,
+                            target_dc,
+                            f"chunk_error:{type(e).__name__}",
+                            stream_id=stream_id,
+                            offset=off,
+                            attempt=tries,
+                            client_disconnected=True,
+                        )
+                        try:
+                            asyncio.create_task(_reconnect_client(use_client_idx, _slot_streamer.client))
+                        except Exception:
+                            pass
                     else:
                         record_route_failure(
                             use_client_idx,
@@ -1832,7 +2101,7 @@ class ByteStreamer:
                         stream_id, seq_idx, off, tries, use_client_idx, target_dc, getattr(e, "args", e),
                     )
                     remember_route_attempt({
-                        "event": "chunk_floodwait" if is_flood else "chunk_error",
+                        "event": "chunk_floodwait" if is_flood else ("chunk_no_workers" if is_no_workers else "chunk_error"),
                         "seq": seq_idx,
                         "offset": off,
                         "attempt": tries,
@@ -1844,10 +2113,10 @@ class ByteStreamer:
                         await refresh_slot_location(slot)
 
                 # Exponential back-off: 0.5 s, 1 s, 2 s, 4 s, 8 s, 10 s (cap)
-                if not is_flood:
+                if not is_flood and not is_no_workers:
                     await asyncio.sleep(min(0.5 * (2 ** (tries - 1)), 10.0))
                 else:
-                    # On floodwait, immediately try next healthy bot in pool
+                    # On floodwait or dead worker, immediately try next healthy bot in pool
                     await asyncio.sleep(0.05)
 
             reason = f"failed_after_retries seq={seq_idx} offset={off} client={client_index} target_dc={target_dc}"
@@ -1906,7 +2175,8 @@ class ByteStreamer:
 
                     if not scheduled_tasks:
                         eff_prefetch_0 = max(1, int(registry_entry.get("effective_prefetch") or prefetch))
-                        if (next_to_schedule - next_to_put) >= (eff_prefetch_0 + max_parallel):
+                        eff_parallel_0 = max(1, int(registry_entry.get("effective_parallelism") or max_parallel))
+                        if (next_to_schedule - next_to_put) >= (eff_prefetch_0 + eff_parallel_0):
                             # Runway-limited: wait for the consumer to drain
                             # before scheduling more (never blocks the stream).
                             await asyncio.sleep(0.05)
@@ -1951,21 +2221,24 @@ class ByteStreamer:
                             results_buffer[seq_idx] = chunk_bytes
 
                             # Runway gating: the ceiling is the *buffered* target
-                            # (effective prefetch) PLUS the pool's in-flight
-                            # workers — parallel fetchers must never be starved
-                            # or the multi-bot pool loses throughput. Runway mode
-                            # raises the buffered target at runtime.
-                            if next_to_schedule < part_count:
-                                eff_prefetch = max(1, int(registry_entry.get("effective_prefetch") or prefetch))
-                                if (next_to_schedule - next_to_put) < (eff_prefetch + max_parallel):
-                                    if stop_event.is_set() or (request and await request.is_disconnected()):
-                                        stop_event.set()
-                                        break
-                                    seq = next_to_schedule
-                                    off = offset + seq * chunk_size
-                                    task = asyncio.create_task(fetch_chunk_with_retries(seq, off))
-                                    scheduled_tasks[seq] = task
-                                    next_to_schedule += 1
+                            # (effective prefetch) PLUS the effective in-flight
+                            # parallelism — parallel fetchers must never be starved
+                            # or the multi-bot pool loses throughput. Use `while` so
+                            # ramp-ups and completions fill freed slots immediately.
+                            eff_prefetch = max(1, int(registry_entry.get("effective_prefetch") or prefetch))
+                            eff_parallel = max(1, int(registry_entry.get("effective_parallelism") or max_parallel))
+                            while (
+                                next_to_schedule < part_count
+                                and (next_to_schedule - next_to_put) < (eff_prefetch + eff_parallel)
+                            ):
+                                if stop_event.is_set() or (request and await request.is_disconnected()):
+                                    stop_event.set()
+                                    break
+                                seq = next_to_schedule
+                                off = offset + seq * chunk_size
+                                task = asyncio.create_task(fetch_chunk_with_retries(seq, off))
+                                scheduled_tasks[seq] = task
+                                next_to_schedule += 1
 
                         except asyncio.CancelledError:
                             raise
@@ -2099,6 +2372,42 @@ class ByteStreamer:
 
                     chunks_seen = registry_entry.get("_chunks_seen", 0) + 1
                     registry_entry["_chunks_seen"] = chunks_seen
+
+                    # Post-seek parallelism ramp: step down on low memory, or step up
+                    # +1 during healthy sequential playback and lazily attach one
+                    # ranked healthy extra client into session_pool.
+                    if chunks_seen >= 8 or registry_entry["total_bytes"] >= 8 * 1024 * 1024:
+                        try:
+                            max_allowed_parallel = max(1, int(cfg_parallelism or parallelism))
+                            eff_par = max(1, int(registry_entry.get("effective_parallelism") or parallelism))
+                            mem_mb = _get_mem_available_mb()
+                            low_mem_limit = int(getattr(Telegram, "ADAPTIVE_PREFETCH_LOW_MEM_MB", 150) or 150)
+                            multi_limit = int(getattr(Telegram, "ADAPTIVE_PREFETCH_MULTI_STREAM_THRESHOLD", 2) or 2)
+                            active_count = sum(
+                                1 for info in ACTIVE_STREAMS.values()
+                                if info.get("status", "active") == "active"
+                            )
+                            if mem_mb is not None and mem_mb < low_mem_limit and eff_par > 1:
+                                registry_entry["effective_parallelism"] = max(1, eff_par - 1)
+                                LOGGER.debug(
+                                    "Stream %s ramp down: eff_parallel=%s mem=%sMB",
+                                    stream_id, registry_entry["effective_parallelism"], mem_mb,
+                                )
+                            elif (
+                                eff_par < max_allowed_parallel
+                                and (mem_mb is None or mem_mb >= low_mem_limit + 50)
+                                and active_count < multi_limit
+                                and (now_ts - float(registry_entry.get("_last_ramp_ts", 0.0) or 0.0)) >= 1.0
+                            ):
+                                registry_entry["_last_ramp_ts"] = now_ts
+                                registry_entry["effective_parallelism"] = min(max_allowed_parallel, eff_par + 1)
+                                LOGGER.debug(
+                                    "Stream %s ramp up: eff_parallel=%s/%s",
+                                    stream_id, registry_entry["effective_parallelism"], max_allowed_parallel,
+                                )
+                                asyncio.create_task(_attach_ranked_extra_client())
+                        except Exception:
+                            pass
 
                     # --- live SLO evaluation (at most once per ~20 s) --------
                     # Storms must alert DURING the stream: on 2026-10-18 the
@@ -2665,6 +2974,7 @@ async def _dc_keepalive_loop():
             for idx, streamer in list(ByteStreamer._instances.items()):
                 client = streamer.client
                 if not getattr(client, "is_connected", False):
+                    asyncio.create_task(_reconnect_client(idx, client))
                     continue
 
                 # Janitor: cancelled fetches must never orphan Session.results

@@ -11,6 +11,7 @@ from Backend.config import Telegram
 from Backend.helper.custom_dl import (
     ACTIVE_STREAMS,
     ByteStreamer,
+    _is_client_healthy,
     client_dc_avg_mbps,
     client_dc_last_seen,
     is_client_cooled_down,
@@ -86,11 +87,18 @@ def select_best_client(target_dc: int) -> int:
     clients = _sr("multi_clients", multi_clients)
     cooled_fn = _sr("is_client_cooled_down", is_client_cooled_down)
     score_fn = _sr("smart_client_score", smart_client_score)
+    healthy_fn = _sr("_is_client_healthy", _is_client_healthy)
     dc_map = _sr("client_dc_map", client_dc_map)
 
     if clients:
-        available = [idx for idx in clients.keys() if not cooled_fn(idx, target_dc)]
-        pool = available or list(clients.keys())
+        healthy = [idx for idx in clients.keys() if healthy_fn(clients[idx])]
+        available = [idx for idx in healthy if not cooled_fn(idx, target_dc)]
+        pool = (
+            available
+            or healthy
+            or [idx for idx in clients.keys() if not cooled_fn(idx, target_dc)]
+            or list(clients.keys())
+        )
         selected = min(pool, key=lambda idx: score_fn(idx, target_dc))
         LOGGER.debug(
             "Selected client %s (DC %s) score=%s",
@@ -110,8 +118,16 @@ def rank_pool_extras(candidates, target_dc: int) -> list:
     blend cooldown, same-DC, failure load, and measured DC speed.
     """
     score_fn = _sr("smart_client_score", smart_client_score)
+    clients = _sr("multi_clients", multi_clients)
+    healthy_fn = _sr("_is_client_healthy", _is_client_healthy)
     try:
-        return sorted(candidates, key=lambda idx: score_fn(idx, int(target_dc or 0)))
+        cand_list = list(candidates)
+        healthy = [
+            idx for idx in cand_list
+            if idx not in clients or healthy_fn(clients[idx])
+        ]
+        pool = healthy if healthy else cand_list
+        return sorted(pool, key=lambda idx: score_fn(idx, int(target_dc or 0)))
     except Exception:
         return list(candidates)
 
@@ -295,11 +311,16 @@ async def decay_client_failures() -> None:
                 failures[k] = max(0, failures[k] - 1)
                 LOGGER.debug("Failure decay: client %s failures → %s", k, failures[k])
         now = _sr("time", time).time()
+        # Leave recently expired cooldown markers intact for one grace window
+        # so soft recovery probes can still detect and probe them before cleanup.
+        expiry_grace_sec = 600.0
         for k in list(cooldowns):
-            if float(cooldowns.get(k) or 0.0) <= now:
+            until = float(cooldowns.get(k) or 0.0)
+            if until <= now and (now - until) > expiry_grace_sec:
                 cooldowns.pop(k, None)
         for k in list(dc_cooldowns):
-            if float(dc_cooldowns.get(k) or 0.0) <= now:
+            until = float(dc_cooldowns.get(k) or 0.0)
+            if until <= now and (now - until) > expiry_grace_sec:
                 dc_cooldowns.pop(k, None)
 
 

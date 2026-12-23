@@ -6,7 +6,7 @@ from collections import OrderedDict
 import httpx
 from fastapi import APIRouter, HTTPException, Depends, Request, Response
 from fastapi.responses import HTMLResponse, RedirectResponse
-from fastapi.templating import Jinja2Templates
+from Backend.fastapi.routes.template_routes import create_templates
 from typing import Optional
 from urllib.parse import unquote, quote, urlencode
 from Backend.config import Telegram
@@ -60,7 +60,7 @@ ADDON_VERSION = __version__
 PAGE_SIZE = 15
 
 router = APIRouter(prefix="/stremio", tags=["Stremio Addon"])
-templates = Jinja2Templates(directory="Backend/fastapi/templates")
+templates = create_templates()
 
 # Define available genres
 GENRES = [

@@ -1,3 +1,4 @@
+import os
 from fastapi import Request, Form, HTTPException, Depends
 from fastapi.responses import RedirectResponse
 from fastapi.templating import Jinja2Templates
@@ -19,7 +20,15 @@ from Backend.helper.analytics import get_activity_overview
 from Backend.config import Telegram
 from datetime import datetime, timezone
 
-templates = Jinja2Templates(directory="Backend/fastapi/templates")
+def create_templates(directory: str = "Backend/fastapi/templates") -> Jinja2Templates:
+    auto_reload = (
+        os.getenv("JINJA_AUTO_RELOAD", "").strip().lower() in {"1", "true", "yes", "on"}
+        or os.getenv("DEBUG", "").strip().lower() in {"1", "true", "yes", "on"}
+    )
+    return Jinja2Templates(directory=directory, auto_reload=auto_reload)
+
+
+templates = create_templates()
 
 
 #----- Shared template context (request, theme metadata) for every page

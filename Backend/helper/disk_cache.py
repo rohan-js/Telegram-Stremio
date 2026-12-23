@@ -159,6 +159,11 @@ def get_first_cache_available_bytes(path: Path) -> int:
     return 0
 
 
+async def get_first_cache_available_bytes_async(path: Path) -> int:
+    """Non-blocking wrapper around ``get_first_cache_available_bytes``."""
+    return await asyncio.to_thread(get_first_cache_available_bytes, path)
+
+
 def touch_cache_file(path: Path) -> None:
     try:
         os.utime(path, None)

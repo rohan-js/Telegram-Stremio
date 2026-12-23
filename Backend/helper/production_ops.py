@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import gzip
 import json
+import os
 import shutil
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -204,19 +205,41 @@ async def create_tracking_backup(db, *, reason: str = "scheduled") -> dict:
     started_at = datetime.utcnow()
     stamp = started_at.strftime("%Y%m%d_%H%M%S")
     archive_path = backup_dir / f"production_{stamp}.jsonl.gz"
+    tmp_path = backup_dir / f"production_{stamp}.jsonl.gz.tmp"
     collection_counts: dict[str, int] = {}
     database_counts: dict[str, dict[str, int]] = {}
     dbs = getattr(db, "dbs", None) or {}
     db_names = (["tracking"] if "tracking" in dbs else []) + sorted(
         k for k in dbs if k.startswith("storage_")
     )
+    seen_db_ids: set[int] = set()
+    seen_collections: set[tuple[str, str]] = set()
     try:
-        with gzip.open(archive_path, "wt", encoding="utf-8") as fh:
+        with gzip.open(tmp_path, "wt", encoding="utf-8") as fh:
             for db_name in db_names:
                 store = dbs[db_name]
+                if id(store) in seen_db_ids:
+                    LOGGER.debug("Skipping duplicate backup database alias %s (same db object)", db_name)
+                    continue
+                seen_db_ids.add(id(store))
+                real_db_name = getattr(store, "name", None)
+                if not isinstance(real_db_name, str) or not real_db_name:
+                    real_db_name = None
                 names = await store.list_collection_names()
                 db_coll_counts: dict[str, int] = {}
                 for name in sorted(names):
+                    if real_db_name is not None:
+                        dedupe_key = (real_db_name, name)
+                        if dedupe_key in seen_collections:
+                            LOGGER.debug(
+                                "Skipping duplicate backup collection %s.%s (physical %s.%s already dumped)",
+                                db_name,
+                                name,
+                                real_db_name,
+                                name,
+                            )
+                            continue
+                        seen_collections.add(dedupe_key)
                     count = 0
                     async for doc in store[name].find({}):
                         payload = {"database": db_name, "collection": name, "document": doc}
@@ -225,6 +248,17 @@ async def create_tracking_backup(db, *, reason: str = "scheduled") -> dict:
                     db_coll_counts[name] = count
                     collection_counts[f"{db_name}.{name}"] = count
                 database_counts[db_name] = db_coll_counts
+        os.chmod(tmp_path, 0o600)
+        verified_docs = 0
+        with gzip.open(tmp_path, "rt", encoding="utf-8") as vf:
+            for line in vf:
+                if not line.strip():
+                    continue
+                json.loads(line)
+                verified_docs += 1
+        if verified_docs <= 0:
+            raise ValueError("Backup verification failed: archive contains 0 documents")
+        os.replace(tmp_path, archive_path)
         finished_at = datetime.utcnow()
         size_bytes = archive_path.stat().st_size
         status = {
@@ -233,6 +267,7 @@ async def create_tracking_backup(db, *, reason: str = "scheduled") -> dict:
             "path": str(archive_path),
             "collections": collection_counts,
             "databases": database_counts,
+            "verified_docs": verified_docs,
             "started_at": started_at,
             "finished_at": finished_at,
             "size_bytes": size_bytes,
@@ -257,6 +292,11 @@ async def create_tracking_backup(db, *, reason: str = "scheduled") -> dict:
             )
         return status
     except Exception as exc:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except Exception:
+            pass
         status = {
             "ok": False,
             "reason": reason,
@@ -271,6 +311,16 @@ async def create_tracking_backup(db, *, reason: str = "scheduled") -> dict:
                 {"$set": status},
                 upsert=True,
             )
+        try:
+            from Backend.helper.owner_alerts import schedule_owner_alert
+
+            schedule_owner_alert(
+                f"🔴 Production backup FAILED ({reason}): {exc}",
+                key="backup-failed",
+                cooldown_sec=6 * 60 * 60,
+            )
+        except Exception:
+            pass
         LOGGER.exception("Tracking backup failed")
         return status
 
@@ -289,7 +339,7 @@ async def start_backup_loop(db) -> None:
         LOGGER.info("Production backup loop disabled.")
         return
     interval = max(1, int(getattr(Telegram, "BACKUP_INTERVAL_HOURS", 24) or 24)) * 3600
-    await asyncio.sleep(60)
+    await asyncio.sleep(300)
     while True:
         try:
             async with BACKGROUND_JOB_LOCK:
@@ -311,6 +361,23 @@ async def get_launch_readiness(db) -> dict:
         if info.get("status", "active") == "active"
     ]
     backup = await get_backup_status(db)
+    backup_ok = bool(backup.get("ok"))
+    backup_fresh = False
+    backup_age_hours = None
+    if backup_ok:
+        raw_finished = backup.get("finished_at")
+        finished_dt = None
+        if isinstance(raw_finished, datetime):
+            finished_dt = raw_finished
+        elif isinstance(raw_finished, str) and raw_finished:
+            try:
+                finished_dt = datetime.fromisoformat(raw_finished.replace("Z", "+00:00")).replace(tzinfo=None)
+            except Exception:
+                finished_dt = None
+        if finished_dt is not None:
+            age_sec = max(0.0, (datetime.utcnow() - finished_dt).total_seconds())
+            backup_age_hours = round(age_sec / 3600.0, 2)
+            backup_fresh = age_sec <= 48 * 3600
     disk = _diskinfo(".")
     mem = _meminfo()
     checks = {
@@ -322,7 +389,9 @@ async def get_launch_readiness(db) -> dict:
         "api_tokens": len(tokens),
         "active_streams": len(active_streams),
         "global_stream_limit": int(getattr(Telegram, "MAX_ACTIVE_STREAMS_GLOBAL", 4) or 4),
-        "backup_ok": bool(backup.get("ok")),
+        "backup_ok": backup_ok,
+        "backup_fresh": backup_fresh,
+        "backup_age_hours": backup_age_hours,
         "memory_available_mb": mem.get("available_mb"),
         "swap_free_mb": mem.get("swap_free_mb"),
         "disk_free_gb": disk.get("free_gb"),
@@ -337,6 +406,8 @@ async def get_launch_readiness(db) -> dict:
         warnings.append("DEFAULT_ADDON_TOKEN is configured; avoid sharing it for paid beta.")
     if not checks["backup_ok"]:
         warnings.append("No successful production backup recorded.")
+    elif not checks["backup_fresh"]:
+        warnings.append("Production backup is stale (> 48h old).")
     if mem.get("available_mb") is not None and mem["available_mb"] < 150:
         warnings.append("Available memory is low.")
     if disk.get("free_gb") is not None and disk["free_gb"] < 5:
@@ -464,7 +535,12 @@ async def _check_load_memory() -> None:
 async def _check_disk_paths() -> None:
     from Backend.helper.owner_alerts import schedule_owner_alert
 
-    paths = {"/": "root", str(Telegram.TORRENT_DOWNLOAD_ROOT or "/downloads"): "downloads"}
+    paths = {
+        "/": "root",
+        str(Telegram.TORRENT_DOWNLOAD_ROOT or "/downloads"): "downloads",
+        "/app/cache": "cache",
+        "/app/backups": "backups",
+    }
     for path, label in paths.items():
         info = _diskinfo(path)
         free_gb = info.get("free_gb")

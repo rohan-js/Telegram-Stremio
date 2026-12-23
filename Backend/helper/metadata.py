@@ -119,6 +119,14 @@ _QUALITY_TOKEN_RE = re.compile(
 )
 _RELEASE_GROUP_RE = re.compile(r"\[[^\]]{1,40}\]")
 _YEAR_RE = re.compile(r"(?:^|[\s._\-(])((?:19|20)\d{2})(?:[\s._\-)]|$)")
+_EXT_SUFFIX_RE = re.compile(r"\.[a-z0-9]{2,4}$", re.I)
+_AUDIO_CODEC_RE = re.compile(r"(?i)(?:^|[\s._-])(?:E[._-]?AC3|AC3|DDP?)[._-]?(?:[1257][._][01])?(?=[\s._-]|$)")
+_AUDIO_CH_BIT_RE = re.compile(r"(?i)(?:^|[\s._-])(?:[1257][._][01]|10bit|8bit)(?=[\s._-]|$)")
+_SEP_RUN_RE = re.compile(r"[\s._-]+")
+_PREFIXED_EP_RE = re.compile(r"(?i)(?:^|\s)(?:e|ep|episode)\s*0*(\d{1,4})(?:\s|$)")
+_BARE_EP_RE = re.compile(r"(?:^|\s)(0*\d{1,4})(?:\s|$)")
+_SPACE_DOT_US_RE = re.compile(r"[\s._]+")
+_TRAILING_EP_RE = re.compile(r"(?i)\s*[-–—]?\s*(?:e|ep|episode)?\s*0*\d{2,4}\s*$")
 
 
 def extract_absolute_episode(filename: str, parsed: dict | None = None) -> int | None:
@@ -143,22 +151,22 @@ def extract_absolute_episode(filename: str, parsed: dict | None = None) -> int |
             pass
 
     name = filename or ""
-    cleaned = re.sub(r"\.[a-z0-9]{2,4}$", " ", name, flags=re.I)
-    cleaned = re.sub(r"(?i)(?:^|[\s._-])(?:E[._-]?AC3|AC3|DDP?)[._-]?(?:[1257][._][01])?(?=[\s._-]|$)", " ", cleaned)
-    cleaned = re.sub(r"(?i)(?:^|[\s._-])(?:[1257][._][01]|10bit|8bit)(?=[\s._-]|$)", " ", cleaned)
+    cleaned = _EXT_SUFFIX_RE.sub(" ", name)
+    cleaned = _AUDIO_CODEC_RE.sub(" ", cleaned)
+    cleaned = _AUDIO_CH_BIT_RE.sub(" ", cleaned)
     cleaned = _RELEASE_GROUP_RE.sub(" ", cleaned)
     cleaned = _RES_WITH_P_RE.sub(" ", cleaned)
     if not _RES_WITH_P_RE.search(name):
         cleaned = _RES_BARE_TRAILING_RE.sub(" ", cleaned)
     cleaned = _QUALITY_TOKEN_RE.sub(" ", cleaned)
     cleaned = _YEAR_RE.sub(" ", cleaned)
-    cleaned = re.sub(r"[\s._-]+", " ", cleaned).strip()
+    cleaned = _SEP_RUN_RE.sub(" ", cleaned).strip()
 
-    prefixed = re.findall(r"(?i)(?:^|\s)(?:e|ep|episode)\s*0*(\d{1,4})(?:\s|$)", cleaned)
+    prefixed = _PREFIXED_EP_RE.findall(cleaned)
     if prefixed:
         return int(prefixed[-1])
 
-    bare = re.findall(r"(?:^|\s)(0*\d{1,4})(?:\s|$)", cleaned)
+    bare = _BARE_EP_RE.findall(cleaned)
     candidates = []
     for x in bare:
         try:
@@ -182,7 +190,7 @@ def clean_anime_search_title(title: str, absolute_ep: int | None = None) -> str:
     if not t:
         return t
     t = _RELEASE_GROUP_RE.sub(" ", t)
-    t = re.sub(r"[\s._]+", " ", t).strip()
+    t = _SPACE_DOT_US_RE.sub(" ", t).strip()
     if absolute_ep is not None:
         t = re.sub(
             rf"(?i)\s*[-–—]?\s*(?:e|ep|episode)?\s*0*{int(absolute_ep)}\s*$",
@@ -190,7 +198,7 @@ def clean_anime_search_title(title: str, absolute_ep: int | None = None) -> str:
             t,
         ).strip()
     if not _SEASON_EP_RE.search(t):
-        t2 = re.sub(r"(?i)\s*[-–—]?\s*(?:e|ep|episode)?\s*0*\d{2,4}\s*$", "", t).strip()
+        t2 = _TRAILING_EP_RE.sub("", t).strip()
         if t2:
             t = t2
     return t or (title or "").strip()

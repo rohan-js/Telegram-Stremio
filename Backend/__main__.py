@@ -95,6 +95,8 @@ async def start_telegram_services():
                 LOGGER.info("Subscription Checker Task Started.")
 
             LOGGER.info("Telegram clients started successfully.")
+            gc.collect()
+            gc.freeze()
             if startup_failures:
                 minutes = int((loop.time() - (first_attempt_at or loop.time())) / 60)
                 schedule_owner_alert(
@@ -208,7 +210,6 @@ async def start_services():
         loop.create_task(start_telegram_services())
         
         LOGGER.info("Telegram-Stremio Started Successfully!")
-        gc.freeze()
         await idle()
     except Exception:
         LOGGER.error("Error during startup:\n" + format_exc())

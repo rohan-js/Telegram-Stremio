@@ -27,5 +27,15 @@ def _server_implementations() -> tuple[str, str]:
 
 
 loop_impl, http_impl = _server_implementations()
-config = uvicorn.Config(app=app, host='0.0.0.0', port=Port, loop=loop_impl, http=http_impl)
+config = uvicorn.Config(
+    app=app,
+    host='0.0.0.0',
+    port=Port,
+    loop=loop_impl,
+    http=http_impl,
+    timeout_keep_alive=15,
+    backlog=1024,
+    proxy_headers=True,
+    forwarded_allow_ips='127.0.0.1',
+)
 server = uvicorn.Server(config)

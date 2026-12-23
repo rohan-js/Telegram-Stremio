@@ -8,10 +8,13 @@ services:
       - ./warp_private/wireproxy/config:/etc/wireproxy/config:ro
       - ./warp_private/wgcf/wgcf-profile.conf:/etc/wireproxy/wgcf-profile.conf:ro
     restart: unless-stopped
+    mem_limit: 96m
+    memswap_limit: 192m
+    cpus: "0.4"
     logging:
       driver: "json-file"
       options:
-        max-size: "1m"
+        max-size: "5m"
         max-file: "3"
 
   telegram-stremio:
@@ -49,10 +52,16 @@ services:
     # under load (2026-09-23 15:40 incident), and an uncapped app starved
     # the control plane into a full freeze on 09-15/09-23.
     cpus: "1.4"
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/login', timeout=5)\" || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 120s
     logging:
       driver: "json-file"
       options:
-        max-size: "1m"     
+        max-size: "5m"
         max-file: "3"
 
   qbittorrent:
@@ -73,7 +82,7 @@ services:
       - /mnt/stremio-downloads/torrents/qbit-config:/config
       - /mnt/stremio-downloads/torrents:/downloads
     restart: unless-stopped
-    stop_grace_period: 30m
+    stop_grace_period: 30s
     tmpfs:
       - /tmp
     mem_limit: 384m
@@ -85,5 +94,5 @@ services:
     logging:
       driver: "json-file"
       options:
-        max-size: "1m"
+        max-size: "5m"
         max-file: "3"

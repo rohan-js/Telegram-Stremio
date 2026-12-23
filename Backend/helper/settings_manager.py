@@ -56,8 +56,8 @@ DEFAULTS: Dict[str, Any] = {
     "stream_picker_prebuffer_enabled": True,
     "stream_list_cache_enabled": True,
     "stream_list_cache_ttl_sec": 20,
-    "parallel": 1,
-    "pre_fetch": 1,
+    "parallel": max(1, min(4, int(getattr(Telegram, "PARALLEL", 1) or 1))),
+    "pre_fetch": max(1, min(2, int(getattr(Telegram, "PRE_FETCH", 1) or 1))),
     "signed_urls_enabled": False,
     "signed_urls_ttl_sec": 21600,
     "require_signed_urls": False,
@@ -370,8 +370,8 @@ class SettingsManager:
         Telegram.STREAM_PICKER_PREBUFFER_ENABLED = bool(data.get("stream_picker_prebuffer_enabled", True))
         Telegram.STREAM_LIST_CACHE_ENABLED = bool(data.get("stream_list_cache_enabled", True))
         Telegram.STREAM_LIST_CACHE_TTL_SEC = max(1, min(300, int(data.get("stream_list_cache_ttl_sec") or 20)))
-        Telegram.PARALLEL = max(1, min(4, int(data.get("parallel") or 1)))
-        Telegram.PRE_FETCH = max(1, min(2, int(data.get("pre_fetch") or 1)))
+        Telegram.PARALLEL = max(1, min(4, int(data.get("parallel") or getattr(Telegram, "PARALLEL", 1) or 1)))
+        Telegram.PRE_FETCH = max(1, min(2, int(data.get("pre_fetch") or getattr(Telegram, "PRE_FETCH", 1) or 1)))
 
     @classmethod
     def secret_statuses(cls) -> List[Dict[str, Any]]:
@@ -507,8 +507,8 @@ class SettingsManager:
                 val = default
             return max(lo, min(hi, val))
 
-        merged["parallel"] = _clamp_int("parallel", 1, 1, 4)
-        merged["pre_fetch"] = _clamp_int("pre_fetch", 1, 1, 2)
+        merged["parallel"] = _clamp_int("parallel", max(1, min(4, int(getattr(Telegram, "PARALLEL", 1) or 1))), 1, 4)
+        merged["pre_fetch"] = _clamp_int("pre_fetch", max(1, min(2, int(getattr(Telegram, "PRE_FETCH", 1) or 1))), 1, 2)
         merged["smart_routing_probe_trust_sec"] = _clamp_float("smart_routing_probe_trust_sec", 60.0, 0.0, 600.0)
         merged["smart_routing_probe_overlap_sec"] = _clamp_float("smart_routing_probe_overlap_sec", 0.4, 0.0, 5.0)
         merged["smart_routing_hedge_delay_sec"] = _clamp_float("smart_routing_hedge_delay_sec", 0.5, 0.1, 5.0)

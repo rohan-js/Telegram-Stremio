@@ -16,11 +16,35 @@ if ! flock -n 9; then
   exit 0
 fi
 
+# Simple log rotation if > 5 MB
+LOG_MAX_BYTES=$((5 * 1024 * 1024))
+if [ -f "${LOG_FILE}" ]; then
+  LOG_SIZE=$(stat -c%s "${LOG_FILE}" 2>/dev/null || wc -c < "${LOG_FILE}" 2>/dev/null || echo 0)
+  if [ "${LOG_SIZE}" -gt "${LOG_MAX_BYTES}" ] 2>/dev/null; then
+    mv -f "${LOG_FILE}" "${LOG_FILE}.1" 2>/dev/null || true
+    : > "${LOG_FILE}" 2>/dev/null || true
+  fi
+fi
+
+read_cfg_val() {
+  local key="$1" raw
+  raw=$(grep -E "^[[:space:]]*${key}=" "${CONFIG}" | tail -n 1 | cut -d= -f2- || true)
+  raw="${raw%$'\r'}"
+  raw=$(printf '%s' "${raw}" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
+  if [ "${#raw}" -ge 2 ]; then
+    case "${raw}" in
+      \"*\") raw="${raw#\"}"; raw="${raw%\"}" ;;
+      \'*\') raw="${raw#\'}"; raw="${raw%\'}" ;;
+    esac
+  fi
+  printf '%s' "${raw}"
+}
+
 STAMP=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-BASE_URL=$(grep -E "^BASE_URL=" "${CONFIG}" | cut -d= -f2- || true)
-ADDON_TOKEN=$(grep -E "^DEFAULT_ADDON_TOKEN=" "${CONFIG}" | cut -d= -f2- || true)
-OWNER_TG_ID=$(grep -E "^OWNER_ID=" "${CONFIG}" | cut -d= -f2- || true)
-BOT_TOKEN=$(grep -E "^BOT_TOKEN=" "${CONFIG}" | cut -d= -f2- || true)
+BASE_URL=$(read_cfg_val "BASE_URL")
+ADDON_TOKEN=$(read_cfg_val "DEFAULT_ADDON_TOKEN")
+OWNER_TG_ID=$(read_cfg_val "OWNER_ID")
+BOT_TOKEN=$(read_cfg_val "BOT_TOKEN")
 
 if [ -z "${BASE_URL}" ] || [ -z "${ADDON_TOKEN}" ]; then
   echo "${STAMP} status=error reason=missing_config_values" >> "${LOG_FILE}"
@@ -122,7 +146,7 @@ metric_last_stream_error() {
 }
 
 wait_for_local_ready() {
-  local timeout_sec=${1:-120}
+  local timeout_sec=${1:-${STARTUP_GRACE_SECONDS}}
   local waited=0
   while [ "${waited}" -lt "${timeout_sec}" ]; do
     if check_local_ready; then
@@ -217,6 +241,8 @@ fi
 
 if [ "${CERT_CRITICAL}" -eq 1 ]; then
   tg_alert "cert_critical" "🔴 tg-stremio watchdog: TLS cert expires in ${CERT_DAYS_LEFT}d (${STAMP}) — run certbot renew"
+elif [ "${CERT_WARN}" -eq 1 ]; then
+  tg_alert "cert_warn" "⚠️ tg-stremio watchdog: TLS cert expires in ${CERT_DAYS_LEFT}d (${STAMP}) — check certbot renewal"
 fi
 
 RELAY_SOCKS_PROXY="${RELAY_SOCKS_PROXY:-172.18.0.1:1080}"
@@ -226,7 +252,11 @@ if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet filelink-
   fi
 fi
 
+FAIL_COUNT_FILE="${ALERT_STATE_DIR}/fail_count"
+
 if [ "${DNS_OK}" -eq 1 ] && [ "${PUBLIC_OK}" -eq 1 ] && [ "${LOCAL_OK}" -eq 1 ] && [ "${CONTAINER_OK}" -eq 1 ] && [ "${MEM_CRITICAL}" -eq 0 ] && [ "${DISK_CRITICAL}" -eq 0 ]; then
+  mkdir -p "${ALERT_STATE_DIR}" 2>/dev/null || true
+  echo "0" > "${FAIL_COUNT_FILE}" 2>/dev/null || true
   log_line "ok"
   exit 0
 fi
@@ -238,7 +268,13 @@ if [ -x "${DUCKDNS_UPDATE}" ]; then
   "${DUCKDNS_UPDATE}" || true
 fi
 
-sudo nginx -t && sudo systemctl reload nginx || true
+NGINX_OK=1
+if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files nginx.service >/dev/null 2>&1; then
+  systemctl is-active --quiet nginx 2>/dev/null || NGINX_OK=0
+fi
+if [ "${NGINX_OK}" -eq 0 ] || { [ "${PUBLIC_OK}" -eq 0 ] && [ "${LOCAL_OK}" -eq 1 ]; }; then
+  sudo nginx -t && sudo systemctl reload nginx || true
+fi
 
 RESTART_REASON=""
 if [ "${LOCAL_OK}" -eq 0 ]; then
@@ -250,15 +286,26 @@ elif [ "${MEM_CRITICAL}" -eq 1 ]; then
 fi
 
 if [ -n "${RESTART_REASON}" ]; then
+  mkdir -p "${ALERT_STATE_DIR}" 2>/dev/null || true
+  FAIL_COUNT=0
+  if [ -f "${FAIL_COUNT_FILE}" ]; then
+    FAIL_COUNT=$(cat "${FAIL_COUNT_FILE}" 2>/dev/null || echo 0)
+  fi
+  FAIL_COUNT=$((FAIL_COUNT + 1))
+  echo "${FAIL_COUNT}" > "${FAIL_COUNT_FILE}" 2>/dev/null || true
+
   if [ "${ACTIVE_STREAMS}" -gt 0 ] 2>/dev/null && [ "${LOCAL_OK}" -eq 1 ]; then
     log_line "restart_skipped" "reason=${RESTART_REASON} active_streams=${ACTIVE_STREAMS}"
     tg_alert "restart_skipped" "⏳ tg-stremio watchdog: restart SKIPPED (${RESTART_REASON}) — ${ACTIVE_STREAMS} active stream(s) at ${STAMP}"
   elif [ "${RESTART_REASON}" != "memory_critical" ] && [ "${CONTAINER_UPTIME_SEC}" -ge 0 ] 2>/dev/null && [ "${CONTAINER_UPTIME_SEC}" -lt "${STARTUP_GRACE_SECONDS}" ] 2>/dev/null; then
     log_line "restart_skipped" "reason=${RESTART_REASON} startup_grace=true uptime_sec=${CONTAINER_UPTIME_SEC} grace_sec=${STARTUP_GRACE_SECONDS}"
+  elif [ "${FAIL_COUNT}" -lt 2 ]; then
+    log_line "restart_skipped" "reason=${RESTART_REASON} debounce=${FAIL_COUNT}/2 active_streams=${ACTIVE_STREAMS}"
   elif docker inspect "${CONTAINER}" >/dev/null 2>&1; then
-    log_line "restarting" "reason=${RESTART_REASON}"
-    tg_alert "restarting" "🔁 tg-stremio watchdog: restarting ${CONTAINER} (${RESTART_REASON}) at ${STAMP}"
+    log_line "restarting" "reason=${RESTART_REASON} fail_count=${FAIL_COUNT}"
+    tg_alert "restarting" "🔁 tg-stremio watchdog: restarting ${CONTAINER} (${RESTART_REASON}, cycle ${FAIL_COUNT}) at ${STAMP}"
     docker restart "${CONTAINER}" >/dev/null || true
+    echo "0" > "${FAIL_COUNT_FILE}" 2>/dev/null || true
   else
     if COMPOSE_CMD=$(compose_cmd); then
       log_line "recreating" "reason=${RESTART_REASON} compose=${COMPOSE_CMD// /_}"
@@ -273,6 +320,7 @@ if [ -n "${RESTART_REASON}" ]; then
         fi
       fi
       (cd "${APP_DIR}" && ${COMPOSE_CMD} "${COMPOSE_FILES[@]}" up -d --no-deps --no-build telegram-stremio) || true
+      echo "0" > "${FAIL_COUNT_FILE}" 2>/dev/null || true
     else
       log_line "recreate_failed" "reason=${RESTART_REASON} docker_compose_v2=missing"
       tg_alert "recreate_failed" "🔴 tg-stremio watchdog: RECREATE FAILED (${RESTART_REASON}, docker compose v2 missing) at ${STAMP} — manual intervention needed"
@@ -280,9 +328,10 @@ if [ -n "${RESTART_REASON}" ]; then
   fi
 fi
 
-wait_for_local_ready 120 || true
+wait_for_local_ready "${STARTUP_GRACE_SECONDS}" || true
 
 if curl -fsS --max-time 15 -o /dev/null "${MANIFEST_URL}" && check_local_ready; then
+  echo "0" > "${FAIL_COUNT_FILE}" 2>/dev/null || true
   log_line "recovered"
   tg_alert "recovered" "✅ tg-stremio watchdog: RECOVERED at ${STAMP}"
   exit 0

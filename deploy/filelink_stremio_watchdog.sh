@@ -47,23 +47,41 @@ POST_REBOOT_VERIFY_SEC="${POST_REBOOT_VERIFY_SEC:-600}"  # 10 min -> manual
 DEFAULT_OWNER_ID="5422223708"
 
 # ---------------------------------------------------------------------------
-# Mode resolution: env DRY_RUN wins, then mode file, default armed.
+# Mode resolution: env DRY_RUN wins, then mode file; fail-safe to dry-run if
+# missing or corrupted, preserving an existing valid armed/dry-run mode file.
 # ---------------------------------------------------------------------------
 mode_now() {
   if [ "${WATCHDOG_DRY_RUN:-0}" = "1" ]; then
     echo "dry-run"
     return
   fi
+  if [ ! -f "${STATE_DIR}/mode" ]; then
+    echo "dry-run"
+    return
+  fi
   local m
-  m=$(cat "${STATE_DIR}/mode" 2>/dev/null || echo "armed")
+  m=$(tr -d '[:space:]' < "${STATE_DIR}/mode" 2>/dev/null || echo "")
   case "${m}" in
     dry-run|armed) echo "${m}" ;;
-    *) echo "armed" ;;
+    *) echo "dry-run" ;;
   esac
 }
 MODE=$(mode_now)
 
+rotate_log() {
+  local max_bytes=$((5 * 1024 * 1024))
+  if [ -f "${WATCHDOG_LOG}" ]; then
+    local sz
+    sz=$(stat -c%s "${WATCHDOG_LOG}" 2>/dev/null || wc -c < "${WATCHDOG_LOG}" 2>/dev/null || echo 0)
+    if [ "${sz}" -gt "${max_bytes}" ] 2>/dev/null; then
+      mv -f "${WATCHDOG_LOG}" "${WATCHDOG_LOG}.1" 2>/dev/null || true
+      : > "${WATCHDOG_LOG}" 2>/dev/null || true
+    fi
+  fi
+}
+
 logw() {
+  rotate_log
   printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >> "${WATCHDOG_LOG}" 2>/dev/null || true
 }
 

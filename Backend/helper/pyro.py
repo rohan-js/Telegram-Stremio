@@ -55,19 +55,23 @@ def get_readable_file_size(size_in_bytes):
     return f'{size_in_bytes:.2f}{SIZE_UNITS[index]}' if index > 0 else f'{size_in_bytes:.0f}B'
 
 
+_CLEAN_MENTION_RE = re.compile(r'_@[A-Za-z]+_|@[A-Za-z]+_|[\[\]\s@]*@[^.\s\[\]]+[\]\[\s@]*')
+_CLEAN_NOISE_RE = re.compile(
+    r'(?<=\W)(org|AMZN|DDP|DD|NF|AAC|TVDL|5\.1|2\.1|2\.0|7\.0|7\.1|5\.0|~|\b\w+kbps\b)(?=\W)',
+    flags=re.IGNORECASE,
+)
+_WS_RE = re.compile(r'\s+')
+_URL_RE = re.compile(r'\b(?:(?:https?|ftp):\/\/|www\.)[^\s/$.?#].[^\s]*')
+_CTRL_WS_RE = re.compile(r"[\r\n\t]+")
+
+
 def clean_filename(filename):
     if not filename:
         return "unknown_file"
     
-    pattern = r'_@[A-Za-z]+_|@[A-Za-z]+_|[\[\]\s@]*@[^.\s\[\]]+[\]\[\s@]*'
-    cleaned_filename = re.sub(pattern, '', filename)
-    
-    cleaned_filename = re.sub(
-        r'(?<=\W)(org|AMZN|DDP|DD|NF|AAC|TVDL|5\.1|2\.1|2\.0|7\.0|7\.1|5\.0|~|\b\w+kbps\b)(?=\W)', 
-        ' ', cleaned_filename, flags=re.IGNORECASE
-    )
-    
-    cleaned_filename = re.sub(r'\s+', ' ', cleaned_filename).strip().replace(' .', '.')
+    cleaned_filename = _CLEAN_MENTION_RE.sub('', filename)
+    cleaned_filename = _CLEAN_NOISE_RE.sub(' ', cleaned_filename)
+    cleaned_filename = _WS_RE.sub(' ', cleaned_filename).strip().replace(' .', '.')
     
     return cleaned_filename if cleaned_filename else "unknown_file"
 
@@ -108,9 +112,8 @@ def remove_urls(text):
     if not text:
         return ""
     
-    url_pattern = r'\b(?:(?:https?|ftp):\/\/|www\.)[^\s/$.?#].[^\s]*'
-    text_without_urls = re.sub(url_pattern, '', text)
-    cleaned_text = re.sub(r'\s+', ' ', text_without_urls).strip()
+    text_without_urls = _URL_RE.sub('', text)
+    cleaned_text = _WS_RE.sub(' ', text_without_urls).strip()
     
     return cleaned_text
 
@@ -119,13 +122,17 @@ _MEDIA_EXTENSION_RE = re.compile(
     rf"\.(?:{'|'.join(VIDEO_EXTENSIONS)})(?:\.\d{{2,3}})?(?=$|[^A-Za-z0-9])",
     re.IGNORECASE,
 )
+_MEDIA_EXTENSION_END_RE = re.compile(
+    rf"\.(?:{'|'.join(VIDEO_EXTENSIONS)})(?:\.\d{{2,3}})?$",
+    re.IGNORECASE,
+)
 
 
 def finalize_media_name(title: str, is_split: bool = False) -> str:
     """Normalize a caption or file name into one stable media filename."""
     value = remove_urls(title or "video")
-    value = re.sub(r"[\r\n\t]+", " ", value)
-    value = re.sub(r"\s+", " ", value).strip().replace(" .", ".")
+    value = _CTRL_WS_RE.sub(" ", value)
+    value = _WS_RE.sub(" ", value).strip().replace(" .", ".")
 
     extension = _MEDIA_EXTENSION_RE.search(value)
     if extension:
@@ -134,7 +141,7 @@ def finalize_media_name(title: str, is_split: bool = False) -> str:
     if is_split:
         value = strip_part_suffix(value)
 
-    if not re.search(rf"\.(?:{'|'.join(VIDEO_EXTENSIONS)})(?:\.\d{{2,3}})?$", value, re.IGNORECASE):
+    if not _MEDIA_EXTENSION_END_RE.search(value):
         value += ".mkv"
     return value
 

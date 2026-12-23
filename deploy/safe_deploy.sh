@@ -11,6 +11,7 @@ APP_DIR="${APP_DIR:-/home/ubuntu/telegram-stremio}"
 SERVICE="${SERVICE:-telegram-stremio}"
 CONTAINER="${CONTAINER:-tg_stremio}"
 IMAGE="${IMAGE:-telegram-stremio:local}"
+PREV_IMAGE="${PREV_IMAGE:-telegram-stremio:prev}"
 IMAGE_REF="${IMAGE_REF:-}"
 STREAM_STATS_URL="${STREAM_STATS_URL:-http://127.0.0.1:8000/stream/stats}"
 LOGIN_URL="${LOGIN_URL:-http://127.0.0.1:8000/login}"
@@ -40,13 +41,13 @@ case "${USE_COMPOSE_OVERRIDE}" in
     fi
     ;;
   auto|*)
-    if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'wgcf_kernel'; then
+    if docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx 'wgcf_kernel'; then
       if [ -f "${COMPOSE_OVERRIDE}" ]; then
         compose_args+=(-f "${COMPOSE_OVERRIDE}")
       else
-        # Silently skipping the override while wgcf_kernel is active recreates
+        # Silently skipping the override while wgcf_kernel exists recreates
         # tg_stremio with its own :8000 mapping and tears the WARP tunnel down.
-        echo "Deployment refused: wgcf_kernel is active but override file '${COMPOSE_OVERRIDE}' not found in ${APP_DIR}." >&2
+        echo "Deployment refused: wgcf_kernel exists but override file '${COMPOSE_OVERRIDE}' not found in ${APP_DIR}." >&2
         exit 3
       fi
     fi
@@ -57,14 +58,19 @@ compose() {
   docker compose "${compose_args[@]}" "$@"
 }
 
-active_streams="$(
-  curl -fsS --max-time 10 "${STREAM_STATS_URL}" \
-    | python3 -c 'import json,sys; print(len(json.load(sys.stdin).get("active_streams", [])))'
-)"
-if [ "${active_streams}" -ne 0 ]; then
-  echo "Deployment refused: ${active_streams} active stream(s)." >&2
-  exit 2
-fi
+check_active_streams() {
+  local count
+  count="$(
+    curl -fsS --max-time 10 "${STREAM_STATS_URL}" \
+      | python3 -c 'import json,sys; print(len(json.load(sys.stdin).get("active_streams", [])))'
+  )"
+  if [ "${count}" -ne 0 ]; then
+    echo "Deployment refused: ${count} active stream(s)." >&2
+    exit 2
+  fi
+}
+
+check_active_streams
 
 expected_version="$(
   python3 - <<'PY'
@@ -79,20 +85,28 @@ print(match.group(1))
 PY
 )"
 
-if [ -n "${IMAGE_REF}" ] && docker pull "${IMAGE_REF}" 2>/dev/null; then
+had_prev=0
+if docker image inspect "${IMAGE}" >/dev/null 2>&1; then
+  docker tag "${IMAGE}" "${PREV_IMAGE}"
+  had_prev=1
+  echo "Tagged previous ${IMAGE} as ${PREV_IMAGE}"
+fi
+
+if [ -n "${IMAGE_REF}" ]; then
+  if ! docker pull "${IMAGE_REF}"; then
+    echo "Deployment refused: pull of ${IMAGE_REF} failed (refusing local build on micro VPS)." >&2
+    exit 7
+  fi
   docker tag "${IMAGE_REF}" "${IMAGE}"
   echo "Pulled ${IMAGE_REF} and tagged as ${IMAGE}"
 else
-  if [ -n "${IMAGE_REF}" ]; then
-    echo "Pull of ${IMAGE_REF} failed; falling back to local build." >&2
-  fi
   compose build "${SERVICE}"
 fi
 
 built_image_id="$(docker image inspect "${IMAGE}" --format '{{.Id}}')"
 
 # config.env is dotenv-quoted (KEY="value"); docker --env-file keeps quotes
-# literally, so emit a cleaned copy for the verification runs only.
+# literally, so emit a cleaned copy for the verification run only.
 verify_env="$(mktemp)"
 python3 - "${APP_DIR}/config.env" "${verify_env}" <<'PY'
 import sys
@@ -100,10 +114,12 @@ import sys
 src, dst = sys.argv[1], sys.argv[2]
 with open(src, encoding="utf-8") as fh, open(dst, "w", encoding="utf-8") as out:
     for line in fh:
-        line = line.rstrip("\n")
-        if not line.strip() or line.lstrip().startswith("#") or "=" not in line:
+        line = line.rstrip("\r\n")
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in line:
             continue
         key, _, value = line.partition("=")
+        key = key.strip()
         value = value.strip()
         if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
             value = value[1:-1]
@@ -112,16 +128,16 @@ PY
 trap 'rm -f "${verify_env}"' EXIT
 
 built_version="$(
-  docker run --rm --env-file "${verify_env}" --entrypoint python "${IMAGE}" -c \
-    'import Backend; print(Backend.__version__)'
+  docker run --rm --memory=256m --env-file "${verify_env}" --entrypoint python "${IMAGE}" -c \
+    'import Backend; from Backend.helper.metadata_matcher import build_title_variants; assert build_title_variants("Patriot.2026", "Patriot", 2026); print(Backend.__version__)'
 )"
 if [ "${built_version}" != "${expected_version}" ]; then
   echo "Built image version mismatch: expected ${expected_version}, got ${built_version}." >&2
   exit 3
 fi
 
-docker run --rm --env-file "${verify_env}" --entrypoint python "${IMAGE}" -c \
-  'from Backend.helper.metadata_matcher import build_title_variants; assert build_title_variants("Patriot.2026", "Patriot", 2026)'
+# Re-check active streams immediately before recreating to avoid TOCTOU.
+check_active_streams
 
 compose up -d --no-deps --force-recreate "${SERVICE}"
 
@@ -130,6 +146,11 @@ until curl -fsS --max-time 10 -o /dev/null "${LOGIN_URL}"; do
   if [ "${SECONDS}" -ge "${deadline}" ]; then
     echo "Application did not become healthy within ${STARTUP_TIMEOUT_SECONDS}s." >&2
     docker logs --tail 100 "${CONTAINER}" >&2 || true
+    if [ "${had_prev}" -eq 1 ]; then
+      echo "Rolling back ${IMAGE} to ${PREV_IMAGE}..." >&2
+      docker tag "${PREV_IMAGE}" "${IMAGE}"
+      compose up -d --no-deps --force-recreate "${SERVICE}" || true
+    fi
     exit 4
   fi
   sleep 5

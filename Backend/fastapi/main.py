@@ -1,5 +1,10 @@
 from fastapi import FastAPI, Request, Form, Depends, Query, Body
-from fastapi.responses import HTMLResponse, RedirectResponse, Response, JSONResponse, JSONResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, Response, JSONResponse
+try:
+    import orjson  # noqa: F401
+    from fastapi.responses import ORJSONResponse as _DefaultJSONResponse
+except ImportError:
+    _DefaultJSONResponse = JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.sessions import SessionMiddleware
@@ -78,7 +83,8 @@ from Backend.fastapi.routes.api_routes import (
 app = FastAPI(
     title="Telegram Stremio Media Server",
     description="A powerful, self-hosted Telegram Stremio Media Server built with FastAPI, MongoDB, and PyroFork seamlessly integrated with Stremio for automated media streaming and discovery.",
-    version=__version__
+    version=__version__,
+    default_response_class=_DefaultJSONResponse,
 )
 
 # --- Middleware Setup ---
