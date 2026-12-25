@@ -20,6 +20,10 @@ class PrewarmKeepaliveTests(unittest.IsolatedAsyncioTestCase):
         self.mock_client = MagicMock()
         self.mock_client.media_sessions = {}
         self.mock_client.is_connected = True
+        self.mock_client.ipv6 = False
+        self.mock_client.get_dc_option = AsyncMock(
+            return_value=MagicMock(ip_address="149.154.167.51", port=443)
+        )
         self.mock_client.storage.test_mode = AsyncMock(return_value=False)
         self.mock_client.storage.dc_id = AsyncMock(return_value=2)
         self.mock_client.storage.auth_key = AsyncMock(return_value=b"test_key_dc2")
