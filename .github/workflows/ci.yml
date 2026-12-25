@@ -273,6 +273,23 @@ jobs:
           go vet ./...
           go test -race -v ./...
 
+      - name: Build static Linux amd64 binaries
+        run: |
+          mkdir -p dist
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/tg-dataplane ./cmd/tg-dataplane
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/tg-fetch-worker ./cmd/tg-fetch-worker
+          sha256sum dist/tg-dataplane dist/tg-fetch-worker
+
+      - name: Upload dataplane binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: dataplane-linux-amd64
+          path: |
+            dataplane/dist/tg-dataplane
+            dataplane/dist/tg-fetch-worker
+          if-no-files-found: error
+          retention-days: 14
+
   build-push:
     needs: [test, go-test]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'

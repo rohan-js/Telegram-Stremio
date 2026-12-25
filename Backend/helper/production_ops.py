@@ -702,7 +702,7 @@ async def wrapped_rollup_yesterday(db) -> int:
     day_start = (now - timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
     day_end = day_start + timedelta(days=1)
 
-    rows = await analytics.aggregate([
+    rows = await (await analytics.aggregate([
         {"$match": {"logged_at": {"$gte": day_start, "$lt": day_end}, "token": {"$exists": True, "$ne": None}}},
         {"$group": {
             "_id": "$token",
@@ -711,7 +711,7 @@ async def wrapped_rollup_yesterday(db) -> int:
             "seconds": {"$sum": "$duration_sec"},
             "titles": {"$addToSet": "$title"},
         }},
-    ]).to_list(None)
+    ])).to_list(None)
 
     day_label = day_start.strftime("%Y-%m-%d")
     written = 0

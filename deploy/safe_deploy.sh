@@ -14,6 +14,9 @@ IMAGE="${IMAGE:-telegram-stremio:local}"
 PREV_IMAGE="${PREV_IMAGE:-telegram-stremio:prev}"
 IMAGE_REF="${IMAGE_REF:-}"
 STREAM_STATS_URL="${STREAM_STATS_URL:-http://127.0.0.1:8000/stream/stats}"
+DATAPLANE_SOCK="${DATAPLANE_SOCK:-/run/tg-stremio/dataplane.sock}"
+DATAPLANE_STATS_URL="${DATAPLANE_STATS_URL:-http://localhost/internal/stats}"
+STREAM_GATE_DELAY_SECONDS="${STREAM_GATE_DELAY_SECONDS:-2}"
 LOGIN_URL="${LOGIN_URL:-http://127.0.0.1:8000/login}"
 MANIFEST_URL="${MANIFEST_URL:-}"
 STARTUP_TIMEOUT_SECONDS="${STARTUP_TIMEOUT_SECONDS:-180}"
@@ -59,18 +62,36 @@ compose() {
 }
 
 check_active_streams() {
-  local count
+  local count dp_count
   count="$(
     curl -fsS --max-time 10 "${STREAM_STATS_URL}" \
       | python3 -c 'import json,sys; print(len(json.load(sys.stdin).get("active_streams", [])))'
   )"
   if [ "${count}" -ne 0 ]; then
-    echo "Deployment refused: ${count} active stream(s)." >&2
+    echo "Deployment refused: ${count} active stream(s) on control plane (${STREAM_STATS_URL})." >&2
     exit 2
+  fi
+
+  if [ -S "${DATAPLANE_SOCK}" ]; then
+    dp_count="$(
+      curl --unix-socket "${DATAPLANE_SOCK}" -fsS --max-time 5 "${DATAPLANE_STATS_URL}" \
+        | python3 -c 'import json,sys; v=json.load(sys.stdin).get("active_streams", 0); print(len(v) if isinstance(v, list) else (int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else 1))'
+    )"
+    if [ "${dp_count}" -ne 0 ]; then
+      echo "Deployment refused: ${dp_count} active stream(s) on dataplane (${DATAPLANE_SOCK})." >&2
+      exit 2
+    fi
   fi
 }
 
-check_active_streams
+check_active_streams_twice() {
+  # Check both planes twice separated by 2s to reduce TOCTOU races.
+  check_active_streams
+  sleep "${STREAM_GATE_DELAY_SECONDS}"
+  check_active_streams
+}
+
+check_active_streams_twice
 
 expected_version="$(
   python3 - <<'PY'
@@ -136,8 +157,8 @@ if [ "${built_version}" != "${expected_version}" ]; then
   exit 3
 fi
 
-# Re-check active streams immediately before recreating to avoid TOCTOU.
-check_active_streams
+# Re-check active streams twice immediately before recreating to avoid TOCTOU.
+check_active_streams_twice
 
 compose up -d --no-deps --force-recreate "${SERVICE}"
 
@@ -176,3 +197,7 @@ if [ -n "${MANIFEST_URL}" ]; then
 fi
 
 echo "Deployment verified: version=${running_version} image=${running_image_id}"
+if [ "${had_prev}" -eq 1 ]; then
+  echo "Rollback command (only when active_streams == 0):"
+  echo "  docker tag ${PREV_IMAGE} ${IMAGE} && docker compose ${compose_args[*]} up -d --no-deps --force-recreate ${SERVICE}"
+fi

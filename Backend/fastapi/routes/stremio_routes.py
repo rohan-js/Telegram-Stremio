@@ -1409,6 +1409,42 @@ async def _cached_external_meta(id: str, parsed: dict, media_type: str) -> Optio
     return meta
 
 
+async def _get_media_details_readthrough(
+    *,
+    imdb_id: Optional[str] = None,
+    tmdb_id: Optional[int] = None,
+    media_type: Optional[str] = None,
+    season_number: Optional[int] = None,
+    episode_number: Optional[int] = None,
+):
+    """Optional SQLite projection read-through lookup with MongoDB fallback."""
+    try:
+        from Backend.helper.db.sqlite_proj import get_default_projection, is_sqlite_proj_enabled
+
+        if is_sqlite_proj_enabled() and season_number is None and episode_number is None:
+            proj = get_default_projection()
+            if proj is not None:
+                media_id = imdb_id or (str(tmdb_id) if tmdb_id is not None else None)
+                if media_id:
+                    cached = proj.get_media(media_id)
+                    if cached is not None:
+                        if not media_type or not cached.get("media_type"):
+                            return cached
+                        req_type = "tv" if media_type in ("series", "tv") else media_type
+                        cached_type = "tv" if cached.get("media_type") in ("series", "tv") else cached.get("media_type")
+                        if req_type == cached_type:
+                            return cached
+    except Exception as e:
+        LOGGER.debug("SQLite read-through skipped: %s", e)
+    return await db.get_media_details(
+        imdb_id=imdb_id,
+        season_number=season_number,
+        episode_number=episode_number,
+        tmdb_id=tmdb_id,
+        media_type=media_type,
+    )
+
+
 @router.api_route("/{token}/meta/{media_type}/{id}.json", methods=["GET", "HEAD"])
 async def get_meta(token: str, media_type: str, id: str, response: Response, token_data: dict = Depends(verify_token)):
     apply_stremio_no_cache(response)
@@ -1432,7 +1468,7 @@ async def get_meta(token: str, media_type: str, id: str, response: Response, tok
     imdb_id = None if parsed["is_tmdb"] else parsed["imdb_id"]
     tmdb_id = parsed.get("tmdb_id")
 
-    media = await db.get_media_details(imdb_id=imdb_id, tmdb_id=tmdb_id, media_type=media_type)
+    media = await _get_media_details_readthrough(imdb_id=imdb_id, tmdb_id=tmdb_id, media_type=media_type)
     if not media:
         if parsed["is_tmdb"]:
             # tmdb-sourced catalog ids (Nuvio Franchises/Discover folders):

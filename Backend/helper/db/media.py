@@ -910,7 +910,7 @@ class MediaCrudMixin:
 
             async def _run_db(db):
                 fetches = [
-                    (coll, await db[coll].aggregate(_pipeline(match, project)).to_list(None))
+                    (coll, await (await db[coll].aggregate(_pipeline(match, project))).to_list(None))
                     for coll, match, project in searches
                 ]
                 combined = []

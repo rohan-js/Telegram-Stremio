@@ -91,7 +91,7 @@ class CatalogMixin:
                 }}}})
             else:
                 pipeline.append({"$project": {"items": 0}})
-        catalogs = await self.dbs["tracking"]["custom_catalogs"].aggregate(pipeline).to_list(None)
+        catalogs = await (await self.dbs["tracking"]["custom_catalogs"].aggregate(pipeline)).to_list(None)
         return [convert_objectid_to_str(self._catalog_with_visibility_defaults(catalog)) for catalog in catalogs]
 
     async def get_custom_catalog(self, catalog_id: str) -> Optional[dict]:

@@ -118,7 +118,7 @@ class ContinueWatchingTests(unittest.IsolatedAsyncioTestCase):
             def __init__(self):
                 self.pipelines = []
 
-            def aggregate(self, pipeline):
+            async def aggregate(self, pipeline):
                 self.pipelines.append(pipeline)
                 return _Cursor()
 

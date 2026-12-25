@@ -809,7 +809,24 @@ async def _prepare_new_media(job: dict) -> None:
                 tail_entry = TAIL_CACHE._cache.get((int(chat_id), int(msg_id)))
                 if tail_entry:
                     tail_bytes = tail_entry[1]
-            parsed_media_info = parse_container_media_info(head_bytes, tail_bytes)
+            parsed_media_info = None
+            if head_bytes:
+                try:
+                    from Backend.helper.dataplane_client import DataplaneClient
+                    dp_client = DataplaneClient()
+                    if dp_client.is_socket_present:
+                        async with dp_client:
+                            dp_probe = await dp_client.probe_bytes(
+                                head_bytes,
+                                tail=tail_bytes or b"",
+                                file_size=int(getattr(file_id, "file_size", 0) or 0),
+                            )
+                        if isinstance(dp_probe, dict) and dp_probe:
+                            parsed_media_info = dp_probe.get("media_info") or dp_probe
+                except Exception as dp_exc:
+                    LOGGER.debug("Dataplane probe_bytes skipped for (%s, %s): %s", chat_id, msg_id, dp_exc)
+            if not parsed_media_info:
+                parsed_media_info = parse_container_media_info(head_bytes, tail_bytes)
             if parsed_media_info:
                 encoded_id = (job.get("metadata_info") or {}).get("encoded_string")
                 await _persist_media_info(int(chat_id), int(msg_id), parsed_media_info, encoded_id=encoded_id)

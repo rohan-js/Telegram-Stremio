@@ -246,7 +246,7 @@ class AnalyticsMixin:
                     "buffering_streams": {"$sum": {"$cond": [{"$gt": ["$buffering_events", 0]}, 1, 0]}},
                 }},
             ]
-            agg = await col.aggregate(pipeline).to_list(1)
+            agg = await (await col.aggregate(pipeline)).to_list(1)
             summary = agg[0] if agg else {}
             summary.pop("_id", None)
 
@@ -268,7 +268,7 @@ class AnalyticsMixin:
                 }},
                 {"$sort": {"_id": 1}},
             ]
-            per_client = await col.aggregate(per_client_pipeline).to_list(None)
+            per_client = await (await col.aggregate(per_client_pipeline)).to_list(None)
             for row in per_client:
                 row["client_index"] = row.pop("_id")
                 row["avg_mbps"]     = round(row.get("avg_mbps", 0), 3)
@@ -330,27 +330,27 @@ class AnalyticsMixin:
                 summary["avg_buffering_rate"] = 0
 
             #----- Most-streamed titles
-            top_titles = await col.aggregate([
+            top_titles = await (await col.aggregate([
                 {"$match": {"title": {"$nin": [None, ""]}}},
                 {"$group": {"_id": "$title", "streams": {"$sum": 1}, "total_bytes": {"$sum": "$total_bytes"}}},
                 {"$sort": {"streams": -1}},
                 {"$limit": 8},
-            ]).to_list(None)
+            ])).to_list(None)
             for r in top_titles:
                 r["title"] = r.pop("_id")
 
             #----- Heaviest viewers (by data transferred)
-            top_users = await col.aggregate([
+            top_users = await (await col.aggregate([
                 {"$match": {"user_name": {"$nin": [None, ""]}}},
                 {"$group": {"_id": "$user_name", "streams": {"$sum": 1}, "total_bytes": {"$sum": "$total_bytes"}}},
                 {"$sort": {"total_bytes": -1}},
                 {"$limit": 8},
-            ]).to_list(None)
+            ])).to_list(None)
             for r in top_users:
                 r["user"] = r.pop("_id")
 
             #----- Streams & data per day (last 14 days, chronological)
-            per_day = await col.aggregate([
+            per_day = await (await col.aggregate([
                 {"$group": {
                     "_id": {"$dateToString": {"format": "%Y-%m-%d", "date": "$logged_at"}},
                     "streams": {"$sum": 1},
@@ -358,7 +358,7 @@ class AnalyticsMixin:
                 }},
                 {"$sort": {"_id": -1}},
                 {"$limit": 14},
-            ]).to_list(None)
+            ])).to_list(None)
             for r in per_day:
                 r["date"] = r.pop("_id")
             per_day.reverse()
@@ -508,7 +508,7 @@ class AnalyticsMixin:
         month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
 
         #----- Live: current month from raw analytics
-        live = await tracking["stream_analytics"].aggregate([
+        live = await (await tracking["stream_analytics"].aggregate([
             {"$match": {"token": token, "logged_at": {"$gte": month_start}}},
             {"$group": {
                 "_id": None,
@@ -517,14 +517,14 @@ class AnalyticsMixin:
                 "seconds": {"$sum": "$duration_sec"},
                 "titles": {"$addToSet": "$title"},
             }},
-        ]).to_list(None)
+        ])).to_list(None)
         live = live[0] if live else {}
-        top_titles = await tracking["stream_analytics"].aggregate([
+        top_titles = await (await tracking["stream_analytics"].aggregate([
             {"$match": {"token": token, "logged_at": {"$gte": month_start}, "title": {"$exists": True, "$ne": None}}},
             {"$group": {"_id": "$title", "plays": {"$sum": 1}}},
             {"$sort": {"plays": -1}},
             {"$limit": 5},
-        ]).to_list(None)
+        ])).to_list(None)
 
         #----- Persisted: closed months of this year from wrapped_monthly
         prefix = f"{year}-"
@@ -633,7 +633,7 @@ class AnalyticsMixin:
             {"$limit": limit},
         ]
         try:
-            rows = await tracking["stream_analytics"].aggregate(pipeline).to_list(limit)
+            rows = await (await tracking["stream_analytics"].aggregate(pipeline)).to_list(limit)
         except Exception as e:
             LOGGER.warning(f"get_continue_watching failed: {e}")
             return []

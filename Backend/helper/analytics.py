@@ -376,7 +376,7 @@ async def get_activity_overview(page: int = 1, per_page: int = 12) -> dict:
             {"$match": {"logged_at": {"$gte": ago}}},
             {"$group": {"_id": "$user_name", "count": {"$sum": 1}}},
         ]
-        async for group in stream_coll.aggregate(pipeline):
+        async for group in await stream_coll.aggregate(pipeline):
             streams24h[group["_id"]] = int(group.get("count") or 0)
     except Exception:
         streams24h = {}

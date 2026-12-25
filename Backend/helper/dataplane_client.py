@@ -7,6 +7,7 @@ rollout and local development (including Windows).
 
 from __future__ import annotations
 
+import base64
 import os
 from typing import Any, Dict, Optional
 
@@ -80,6 +81,7 @@ class DataplaneClient:
         *,
         json_body: Optional[Dict[str, Any]] = None,
         params: Optional[Dict[str, Any]] = None,
+        timeout: Optional[float] = None,
     ) -> Optional[Dict[str, Any]]:
         if not self.is_socket_present:
             return None
@@ -89,6 +91,7 @@ class DataplaneClient:
                 path,
                 json=json_body,
                 params=params,
+                timeout=timeout if timeout is not None else self.timeout,
             )
             if resp.status_code >= 400:
                 return None
@@ -122,9 +125,41 @@ class DataplaneClient:
         """Return ``/internal/stats`` JSON, or ``None`` if unavailable."""
         return await self._request_json("GET", "/internal/stats")
 
+    async def stats(self) -> Optional[Dict[str, Any]]:
+        """Alias for ``get_stats()`` returning ``/internal/stats`` JSON."""
+        return await self.get_stats()
+
     async def get_metrics(self) -> Optional[str]:
         """Return Prometheus/text ``/internal/metrics``, or ``None`` if unavailable."""
         return await self._request_text("GET", "/internal/metrics")
+
+    async def probe_bytes(
+        self,
+        head: bytes,
+        tail: bytes = b"",
+        file_size: int = 0,
+        *,
+        timeout: Optional[float] = 1.5,
+    ) -> Optional[Dict[str, Any]]:
+        """Send raw head/tail bytes to ``/internal/probe`` over Unix socket.
+
+        Returns ``None`` gracefully when the socket is absent, unreachable, or
+        returns an error so callers can fall back to the Python prober.
+        """
+        if not self.is_socket_present:
+            return None
+        payload: Dict[str, Any] = {
+            "head_b64": base64.b64encode(head or b"").decode("ascii"),
+            "tail_b64": base64.b64encode(tail or b"").decode("ascii"),
+            "file_size": max(0, int(file_size or 0)),
+        }
+        req_timeout = min(self.timeout, float(timeout)) if timeout is not None else self.timeout
+        return await self._request_json(
+            "POST",
+            "/internal/probe",
+            json_body=payload,
+            timeout=req_timeout,
+        )
 
     async def probe_file(
         self,

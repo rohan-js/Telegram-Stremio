@@ -4,9 +4,9 @@ from asyncio import create_task
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
-import motor.motor_asyncio
 from bson import ObjectId
-from pymongo import ASCENDING, DESCENDING, ReturnDocument
+from pymongo import ASCENDING, DESCENDING, AsyncMongoClient, ReturnDocument
+from pymongo.asynchronous.database import AsyncDatabase
 
 from Backend.config import Telegram
 from Backend.helper.bounded import BoundedDict
@@ -40,8 +40,8 @@ class DatabaseCoreMixin:
         if len(self.db_uris) < 2:
             raise ValueError("At least 2 database URIs are required (1 for tracking + 1 for storage).")
 
-        self.clients: Dict[str, motor.motor_asyncio.AsyncIOMotorClient] = {}
-        self.dbs: Dict[str, motor.motor_asyncio.AsyncIOMotorDatabase] = {}
+        self.clients: Dict[str, AsyncMongoClient] = {}
+        self.dbs: Dict[str, AsyncDatabase] = {}
 
         self.current_db_index = 1
         self._torrent_stats_refreshing = set()
@@ -49,7 +49,7 @@ class DatabaseCoreMixin:
     async def connect(self):
         try:
             for index, uri in enumerate(self.db_uris):
-                client = motor.motor_asyncio.AsyncIOMotorClient(uri)
+                client = AsyncMongoClient(uri)
                 db_key = "tracking" if index == 0 else f"storage_{index}"
                 self.clients[db_key] = client
                 self.dbs[db_key] = client[self.db_name]
@@ -197,7 +197,7 @@ class DatabaseCoreMixin:
 
     async def disconnect(self):
         for client in self.clients.values():
-            client.close()
+            await client.close()
         LOGGER.info("All database connections closed.")
 
     @staticmethod

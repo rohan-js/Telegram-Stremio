@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"log"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/rohan-js/Telegram-Stremio/dataplane/internal/metrics"
 	"github.com/rohan-js/Telegram-Stremio/dataplane/internal/mtproto"
+	"github.com/rohan-js/Telegram-Stremio/dataplane/internal/probe"
 )
 
 const (
@@ -35,14 +37,24 @@ type ProbeService interface {
 	ServeHTTP(w http.ResponseWriter, r *http.Request)
 }
 
+type probeRequest struct {
+	HeadB64  string `json:"head_b64"`
+	TailB64  string `json:"tail_b64"`
+	FileSize int64  `json:"file_size"`
+}
+
 type serverDeps struct {
-	metrics   *metrics.Registry
-	cooldowns *mtproto.CooldownTracker
-	hedges    *mtproto.HedgeBudget
-	dialer    *net.Dialer
-	fwmark    int
-	spill     SpillService
-	probe     ProbeService
+	startedAt    time.Time
+	metrics      *metrics.Registry
+	cooldowns    *mtproto.CooldownTracker
+	hedges       *mtproto.HedgeBudget
+	fileRefCache *mtproto.FileRefCache
+	poolCfg      mtproto.PoolConfig
+	bots         []mtproto.BotLaneConfig
+	dialer       *net.Dialer
+	fwmark       int
+	spill        SpillService
+	probe        ProbeService
 }
 
 func main() {
@@ -50,12 +62,20 @@ func main() {
 	fwmark := envIntOr("TG_FWMARK", mtproto.DefaultFWMark)
 	shutdownTimeout := envDurationOr("TG_SHUTDOWN_TIMEOUT", defaultShutdownTimeout)
 
+	poolCfg := mtproto.DefaultPoolConfig()
+	poolCfg.FWMark = fwmark
+	bots := mtproto.ParseMultiTokensEnv(os.Getenv)
+
 	deps := &serverDeps{
-		metrics:   metrics.NewRegistry(),
-		cooldowns: mtproto.NewCooldownTracker(),
-		hedges:    mtproto.NewHedgeBudget(),
-		dialer:    mtproto.MarkedDialer(fwmark),
-		fwmark:    fwmark,
+		startedAt:    time.Now(),
+		metrics:      metrics.NewRegistry(),
+		cooldowns:    mtproto.NewCooldownTracker(),
+		hedges:       mtproto.NewHedgeBudget(),
+		fileRefCache: mtproto.NewFileRefCache(mtproto.DefaultFileRefTTL),
+		poolCfg:      poolCfg,
+		bots:         bots,
+		dialer:       mtproto.MarkedDialer(fwmark),
+		fwmark:       fwmark,
 	}
 
 	mux := buildMux(deps)
@@ -76,7 +96,8 @@ func main() {
 
 	errCh := make(chan error, 1)
 	go func() {
-		log.Printf("tg-dataplane: listening on unix:%s (mode %04o, fwmark 0x%x)", sockPath, defaultSocketMode, fwmark)
+		log.Printf("tg-dataplane: listening on unix:%s (mode %04o, fwmark 0x%x, bots=%d, pool=%dx%d)",
+			sockPath, defaultSocketMode, fwmark, len(bots), poolCfg.DCConns, poolCfg.MaxInflightPerConn)
 		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
@@ -102,12 +123,16 @@ func main() {
 func buildMux(d *serverDeps) *http.ServeMux {
 	mux := http.NewServeMux()
 
-	mux.HandleFunc("/health", func(w http.ResponseWriter, _ *http.Request) {
+	healthHandler := func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{
-			"status": "ok",
-			"fwmark": d.fwmark,
+			"status":     "ok",
+			"role":       "dataplane",
+			"fwmark":     d.fwmark,
+			"uptime_sec": int64(time.Since(d.startedAt).Seconds()),
 		})
-	})
+	}
+	mux.HandleFunc("/health", healthHandler)
+	mux.HandleFunc("/healthz", healthHandler)
 
 	mux.HandleFunc("/internal/stats", func(w http.ResponseWriter, _ *http.Request) {
 		rpcs, hedges, tripped := d.hedges.Stats()
@@ -116,16 +141,65 @@ func buildMux(d *serverDeps) *http.ServeMux {
 			spillBytes = d.spill.BytesUsed()
 			d.metrics.SetSpillBytesUsed(spillBytes)
 		}
+		laneCounts := map[string]int{"direct": 0, "warp": 0, "relay": 0}
+		for _, b := range d.bots {
+			laneCounts[b.Lane]++
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"status":           "ok",
-			"spill_bytes_used": spillBytes,
-			"hedge_window_rpc": rpcs,
-			"hedge_window_cnt": hedges,
-			"hedge_tripped":    tripped,
+			"status":                "ok",
+			"role":                  "dataplane",
+			"fwmark":                d.fwmark,
+			"uptime_sec":            int64(time.Since(d.startedAt).Seconds()),
+			"bots_configured":       len(d.bots),
+			"bot_lanes":             laneCounts,
+			"pool_dc_conns":         d.poolCfg.DCConns,
+			"pool_inflight_per_conn": d.poolCfg.MaxInflightPerConn,
+			"file_ref_cache_len":    d.fileRefCache.Len(),
+			"spill_bytes_used":      spillBytes,
+			"hedge_window_rpc":      rpcs,
+			"hedge_window_cnt":      hedges,
+			"hedge_tripped":         tripped,
 		})
 	})
 
 	mux.Handle("/internal/metrics", d.metrics.Handler())
+
+	probeHandler := func(w http.ResponseWriter, r *http.Request) {
+		if d.probe != nil {
+			d.probe.ServeHTTP(w, r)
+			return
+		}
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req probeRequest
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json payload"})
+			return
+		}
+		head, err := base64.StdEncoding.DecodeString(req.HeadB64)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid head_b64"})
+			return
+		}
+		var tail []byte
+		if req.TailB64 != "" {
+			tail, err = base64.StdEncoding.DecodeString(req.TailB64)
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid tail_b64"})
+				return
+			}
+		}
+		info, ok := probe.ProbeContainer(head, tail, req.FileSize)
+		if !ok {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{"ok": false, "error": "unrecognized container"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "media_info": info})
+	}
+	mux.HandleFunc("/internal/probe", probeHandler)
+	mux.HandleFunc("/probe/", probeHandler)
 
 	mux.HandleFunc("/dl/", func(w http.ResponseWriter, r *http.Request) {
 		d.metrics.IncActiveStreams()
@@ -141,14 +215,6 @@ func buildMux(d *serverDeps) *http.ServeMux {
 
 	mux.HandleFunc("/downloaded/", func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "downloaded handler not yet wired", http.StatusNotImplemented)
-	})
-
-	mux.HandleFunc("/probe/", func(w http.ResponseWriter, r *http.Request) {
-		if d.probe != nil {
-			d.probe.ServeHTTP(w, r)
-			return
-		}
-		http.Error(w, "probe handler not yet wired", http.StatusNotImplemented)
 	})
 
 	return mux

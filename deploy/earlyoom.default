@@ -3,8 +3,13 @@
 # fired and the box froze into a softdog reboot. The v1.6.2 comparison is
 # 'MemAvailablePercent <= mem_kill && SwapFreePercent <= swap_kill', so
 # -s 100 makes the swap side unconditionally true; decisions are then
-# memory-only: SIGTERM at 20%, SIGKILL at 12%. The app restarts in ~1 min
+# memory-only: SIGTERM at 14%, SIGKILL at 8%. The app restarts in ~1 min
 # (compose restart policy + 25s stop grace).
+#
+# Startup margin tuning (2026-12-26): on container recreate, the old -m 20,12
+# threshold fired SIGTERM once during the boot burst at VmRSS 338 MiB.
+# -m 14,8 leaves ~134 MiB for SIGTERM and ~76 MiB for SIGKILL on the 956 MiB
+# E2.1.Micro, avoiding false boot kills while still preventing OOM freezes.
 #
 # --prefer matches /proc/PID/comm (earlyoom v1.6.2 kill.c -> get_comm), NOT the
 # command line. The app's argv is '/app/.venv/bin/python -m Backend' but its
@@ -12,4 +17,4 @@
 # 2026-11-30: selected-victim badness identical 713 with and without it).
 # Anchored because this box also runs comm 'python3'
 # (deploy/warp_control_server.py), which must not be preferred over the app.
-EARLYOOM_ARGS="-m 20,12 -s 100,100 --prefer '^python$' --avoid 'sshd|systemd|nginx|dockerd|containerd|qbittorrent-nox|watchdog_petter'"
+EARLYOOM_ARGS="-m 14,8 -s 100,100 --prefer '^python$' --avoid 'sshd|systemd|nginx|dockerd|containerd|qbittorrent-nox|watchdog_petter'"

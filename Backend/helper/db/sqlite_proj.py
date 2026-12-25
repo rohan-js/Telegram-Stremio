@@ -12,6 +12,8 @@ modules are untouched until Phase 4 integration.
 
 from __future__ import annotations
 
+import asyncio
+from collections import deque
 import json
 import os
 import re
@@ -22,6 +24,14 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 DEFAULT_SQLITE_PROJECTION_PATH = "/mnt/stremio-downloads/cache/projection.db"
+DEFAULT_ANALYTICS_FLUSH_INTERVAL_SEC = 15.0
+MAX_ANALYTICS_QUEUE_SIZE = 5000
+
+_TRUTHY_ENV = {"1", "true", "yes", "on"}
+_analytics_lock = threading.Lock()
+_analytics_queue: deque[Dict[str, Any]] = deque()
+_default_proj_lock = threading.Lock()
+_default_proj: Optional["SQLiteProjection"] = None
 
 REQUIRED_PRAGMAS: Tuple[Tuple[str, str], ...] = (
     ("journal_mode", "WAL"),
@@ -137,11 +147,134 @@ CREATE TABLE IF NOT EXISTS meta_state (
 """
 
 
+def is_sqlite_proj_enabled() -> bool:
+    """Return True only when SQLITE_PROJ_ENABLED is explicitly enabled."""
+    raw = os.getenv("SQLITE_PROJ_ENABLED", "")
+    return raw.strip().lower() in _TRUTHY_ENV
+
+
 def resolve_projection_path(path: Optional[str | os.PathLike[str]] = None) -> str:
     """Resolve the SQLite projection DB path from argument, env, or default."""
     if path:
         return str(path)
     return os.getenv("SQLITE_PROJECTION_PATH") or DEFAULT_SQLITE_PROJECTION_PATH
+
+
+def get_default_projection(path: Optional[str | os.PathLike[str]] = None) -> Optional["SQLiteProjection"]:
+    """Return the process-wide SQLiteProjection when enabled, else None."""
+    if not is_sqlite_proj_enabled():
+        return None
+    global _default_proj
+    resolved = resolve_projection_path(path)
+    with _default_proj_lock:
+        if _default_proj is None or _default_proj.path != resolved:
+            if _default_proj is not None:
+                _default_proj.close()
+            _default_proj = SQLiteProjection(resolved)
+        return _default_proj
+
+
+def reset_default_projection() -> None:
+    """Close and clear the cached default projection singleton (for tests)."""
+    global _default_proj
+    with _default_proj_lock:
+        if _default_proj is not None:
+            _default_proj.close()
+            _default_proj = None
+
+
+def enqueue_analytics_event(
+    event: Dict[str, Any],
+    *,
+    max_size: int = MAX_ANALYTICS_QUEUE_SIZE,
+) -> bool:
+    """Enqueue an analytics event into the memory-bounded buffer.
+
+    Returns True if accepted, False if invalid or the buffer is at capacity.
+    """
+    if not isinstance(event, dict):
+        return False
+    cap = max(1, int(max_size))
+    item = dict(event)
+    item.setdefault("queued_at", time.time())
+    with _analytics_lock:
+        if len(_analytics_queue) >= cap:
+            return False
+        _analytics_queue.append(item)
+        return True
+
+
+def get_pending_analytics_count() -> int:
+    """Return the number of buffered analytics events awaiting flush."""
+    with _analytics_lock:
+        return len(_analytics_queue)
+
+
+def clear_pending_analytics() -> None:
+    """Discard all buffered analytics events (for tests/shutdown)."""
+    with _analytics_lock:
+        _analytics_queue.clear()
+
+
+def flush_pending_analytics(
+    flush_cb: Optional[Callable[[List[Dict[str, Any]]], Any]] = None,
+    batch_size: int = 200,
+    *,
+    max_queue_size: int = MAX_ANALYTICS_QUEUE_SIZE,
+) -> int:
+    """Drain up to ``batch_size`` buffered events and pass them to ``flush_cb``.
+
+    If ``flush_cb`` raises an exception, the batch is requeued at the front of
+    the buffer (up to ``max_queue_size``) so transient DB errors do not lose
+    events, and the exception is re-raised.
+    """
+    limit = max(1, int(batch_size))
+    cap = max(1, int(max_queue_size))
+    batch: List[Dict[str, Any]] = []
+    with _analytics_lock:
+        while _analytics_queue and len(batch) < limit:
+            batch.append(_analytics_queue.popleft())
+    if not batch:
+        return 0
+    if flush_cb is None:
+        return len(batch)
+    try:
+        flush_cb(batch)
+        return len(batch)
+    except Exception:
+        with _analytics_lock:
+            available = max(0, cap - len(_analytics_queue))
+            if available > 0:
+                to_requeue = batch[-available:] if len(batch) > available else batch
+                for item in reversed(to_requeue):
+                    _analytics_queue.appendleft(item)
+        raise
+
+
+async def run_analytics_flush_loop(
+    flush_cb: Callable[[List[Dict[str, Any]]], Any],
+    *,
+    interval_sec: float = DEFAULT_ANALYTICS_FLUSH_INTERVAL_SEC,
+    batch_size: int = 200,
+    stop_event: Optional[asyncio.Event] = None,
+) -> None:
+    """Periodically flush buffered analytics events every ``interval_sec`` seconds."""
+    delay = max(0.1, float(interval_sec))
+    while stop_event is None or not stop_event.is_set():
+        try:
+            if stop_event is not None:
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=delay)
+                    break
+                except asyncio.TimeoutError:
+                    pass
+            else:
+                await asyncio.sleep(delay)
+            flush_pending_analytics(flush_cb, batch_size=batch_size)
+        except asyncio.CancelledError:
+            break
+        except Exception:
+            continue
 
 
 def _apply_pragmas(conn: sqlite3.Connection) -> None:

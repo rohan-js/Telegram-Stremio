@@ -31,8 +31,8 @@ class FakeCollection:
                     return d
         return None
 
-    def aggregate(self, pipeline):
-        # synchronous cursor (like motor): results fetched via awaited to_list
+    async def aggregate(self, pipeline):
+        # async coroutine cursor (matches pymongo AsyncMongoClient)
         match = next((st for st in pipeline if "$match" in st), {}).get("$match", {})
         group = next((st for st in pipeline if "$group" in st), {}).get("$group", {})
         rows = self.docs
