@@ -1011,13 +1011,28 @@ class ByteStreamer:
             current_dc = await self.client.storage.dc_id()
 
             if hasattr(self.client, "get_dc_option"):
-                dc_option = await self.client.get_dc_option(
-                    dc, is_media=True, ipv6=bool(getattr(self.client, "ipv6", False)), is_cdn=False
+                ipv6 = bool(getattr(self.client, "ipv6", False))
+                media_dc_opt = await asyncio.wait_for(
+                    self.client.get_dc_option(dc, is_media=True, ipv6=ipv6, is_cdn=False),
+                    timeout=15.0,
                 )
-                server_address = dc_option.ip_address
-                port = dc_option.port
+                server_address = media_dc_opt.ip_address
+                port = media_dc_opt.port
                 if dc != current_dc:
-                    auth_key = await Auth(self.client, dc, server_address, port, test_mode).create()
+                    prod_dc_opt = await asyncio.wait_for(
+                        self.client.get_dc_option(dc, is_media=False, ipv6=ipv6, is_cdn=False),
+                        timeout=15.0,
+                    )
+                    auth_key = await asyncio.wait_for(
+                        Auth(
+                            self.client,
+                            dc,
+                            prod_dc_opt.ip_address,
+                            prod_dc_opt.port,
+                            test_mode,
+                        ).create(),
+                        timeout=15.0,
+                    )
                 else:
                     auth_key = await self.client.storage.auth_key()
                 session = Session(self.client, dc, server_address, port, auth_key, test_mode, is_media=True)
@@ -1031,22 +1046,28 @@ class ByteStreamer:
             session.timeout = 30
             session.sleep_threshold = 60
 
-            await session.start()
+            await asyncio.wait_for(session.start(), timeout=15.0)
 
             if dc != current_dc:
-                for _ in range(6):
+                for _ in range(3):
                     try:
-                        exported = await self.client.invoke(raw.functions.auth.ExportAuthorization(dc_id=dc))
-                        await session.send(raw.functions.auth.ImportAuthorization(id=exported.id, bytes=exported.bytes))
+                        exported = await asyncio.wait_for(
+                            self.client.invoke(raw.functions.auth.ExportAuthorization(dc_id=dc)),
+                            timeout=10.0,
+                        )
+                        await asyncio.wait_for(
+                            session.send(raw.functions.auth.ImportAuthorization(id=exported.id, bytes=exported.bytes)),
+                            timeout=10.0,
+                        )
                         break
                     except AuthBytesInvalid:
-                        LOGGER.debug("AuthBytesInvalid during media session import for client %s DC %s; retrying...", self.client_index, dc)
+                        LOGGER.warning("AuthBytesInvalid during media session import for client %s DC %s; retrying...", self.client_index, dc)
                         await asyncio.sleep(0.5)
-                    except OSError:
-                        LOGGER.debug("OSError during media session import for client %s DC %s; retrying...", self.client_index, dc)
+                    except OSError as e:
+                        LOGGER.warning("OSError during media session import for client %s DC %s: %s; retrying...", self.client_index, dc, e)
                         await asyncio.sleep(1)
                     except Exception as e:
-                        LOGGER.debug("Error during media session import for client %s DC %s: %s", self.client_index, dc, e)
+                        LOGGER.warning("Error during media session import for client %s DC %s: %s", self.client_index, dc, e)
                         break
 
             self.client.media_sessions[dc] = session
@@ -1287,13 +1308,22 @@ class ByteStreamer:
 
             test_mode = await self.client.storage.test_mode()
             if hasattr(self.client, "get_dc_option"):
-                dc_option = await self.client.get_dc_option(
-                    dc_id, is_media=True, ipv6=bool(getattr(self.client, "ipv6", False)), is_cdn=True
+                ipv6 = bool(getattr(self.client, "ipv6", False))
+                cdn_dc_opt = await asyncio.wait_for(
+                    self.client.get_dc_option(dc_id, is_media=True, ipv6=ipv6, is_cdn=True),
+                    timeout=15.0,
                 )
-                server_address = dc_option.ip_address
-                port = dc_option.port
-                auth_key = await Auth(self.client, dc_id, server_address, port, test_mode).create()
-                cdn_session = Session(self.client, dc_id, server_address, port, auth_key, test_mode, is_media=True, is_cdn=True)
+                prod_dc_opt = await asyncio.wait_for(
+                    self.client.get_dc_option(dc_id, is_media=False, ipv6=ipv6, is_cdn=False),
+                    timeout=15.0,
+                )
+                auth_key = await asyncio.wait_for(
+                    Auth(self.client, dc_id, prod_dc_opt.ip_address, prod_dc_opt.port, test_mode).create(),
+                    timeout=15.0,
+                )
+                cdn_session = Session(
+                    self.client, dc_id, cdn_dc_opt.ip_address, cdn_dc_opt.port, auth_key, test_mode, is_media=True, is_cdn=True
+                )
             else:
                 auth_key = await Auth(self.client, dc_id, test_mode).create()
                 cdn_session = Session(self.client, dc_id, auth_key, test_mode, is_media=True, is_cdn=True)
