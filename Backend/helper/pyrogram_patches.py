@@ -50,6 +50,7 @@ _ORIG_SEND = None
 _SEND_TIMEOUT_DEFAULT: float = 15.0
 
 _APPLIED = False
+_NATIVE_CLEANUP = False
 
 
 async def send_with_results_cleanup(
@@ -104,6 +105,14 @@ def _install_factory_hook() -> bool:
     return True
 
 
+def _has_native_results_cleanup(source: str) -> bool:
+    """Return True if Session.send already pops msg_id in a finally block."""
+    if "finally:" not in source:
+        return False
+    tail = source.split("finally:", 1)[1]
+    return "self.results.pop(msg_id" in tail
+
+
 def _install_send_cleanup() -> bool:
     from pyrogram.session.session import Session
 
@@ -115,6 +124,16 @@ def _install_send_cleanup() -> bool:
         source = inspect.getsource(original)
     except (OSError, TypeError):
         source = ""
+
+    global _NATIVE_CLEANUP
+    if _has_native_results_cleanup(source):
+        _NATIVE_CLEANUP = True
+        LOGGER.info(
+            "pyrogram_patches: Session.send already has native finally-block "
+            "results cleanup; wrapper not needed (janitor sweep remains)"
+        )
+        return True
+
     if "self.results[msg_id] = Result()" not in source:
         LOGGER.warning(
             "pyrogram_patches: unrecognized Session.send implementation; "
@@ -142,16 +161,21 @@ def apply_patches() -> bool:
     if _APPLIED:
         return True
 
-    factory_ok = False
     send_ok = False
-    try:
-        factory_ok = _install_factory_hook()
-    except Exception as exc:  # pragma: no cover - defensive
-        LOGGER.warning("pyrogram_patches: factory hook failed: %s", exc)
     try:
         send_ok = _install_send_cleanup()
     except Exception as exc:  # pragma: no cover - defensive
         LOGGER.warning("pyrogram_patches: send cleanup failed: %s", exc)
+
+    if _NATIVE_CLEANUP:
+        _APPLIED = True
+        return True
+
+    factory_ok = False
+    try:
+        factory_ok = _install_factory_hook()
+    except Exception as exc:  # pragma: no cover - defensive
+        LOGGER.warning("pyrogram_patches: factory hook failed: %s", exc)
 
     _APPLIED = factory_ok and send_ok
     if _APPLIED:

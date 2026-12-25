@@ -126,6 +126,24 @@ def _quality_score(value: str) -> int:
     return 0
 
 
+def _normalize_stream_labels(stream: dict) -> List[str]:
+    """Normalize iptv-org streams.labels (Sept 2026 array) with fallback to singular label."""
+    labels: List[str] = []
+    raw_labels = stream.get("labels")
+    if isinstance(raw_labels, (list, tuple, set)):
+        for entry in raw_labels:
+            text = str(entry or "").strip()
+            if text and text not in labels:
+                labels.append(text)
+    if not labels:
+        raw_label = stream.get("label")
+        if raw_label is not None:
+            text = str(raw_label).strip()
+            if text:
+                labels.append(text)
+    return labels
+
+
 def _stream_rank(stream: dict, feed: Optional[dict]) -> Tuple[int, int, int, int]:
     url = str(stream.get("url") or "")
     quality = stream.get("quality") or (feed or {}).get("format") or ""
@@ -403,6 +421,7 @@ async def _sync_iptv_data_locked(db, force: bool = False) -> dict:
                     "url": str(stream.get("url")),
                     "title": str(stream.get("title") or ""),
                     "quality": str(quality),
+                    "labels": _normalize_stream_labels(stream),
                     "feed": feed_id or None,
                     "feed_name": (feed or {}).get("name") or feed_id or None,
                     "is_main_feed": bool((feed or {}).get("is_main", False)),

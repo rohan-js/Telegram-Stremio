@@ -26,6 +26,7 @@ class QualityDetail(BaseModel):
     sources: Optional[List[str]] = None
     filename: Optional[str] = None
     video_size: Optional[int] = None
+    video_hash: Optional[str] = None
     origin_chat_id: Optional[int] = None
     origin_msg_id: Optional[int] = None
     torrent_private: bool = False

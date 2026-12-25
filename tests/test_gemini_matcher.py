@@ -224,6 +224,22 @@ class GeminiMatcherTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(gemini_matcher.should_use_gemini(decision))
 
+    def test_gemini_request_body_thinking_config(self):
+        body_31 = gemini_matcher._gemini_request_body("hi", "gemini-3.1-flash-lite")
+        self.assertEqual(
+            body_31["generationConfig"].get("thinkingConfig"),
+            {"thinkingLevel": "MINIMAL", "includeThoughts": False},
+        )
+        body_30 = gemini_matcher._gemini_request_body("hi", "gemini-3-flash")
+        self.assertEqual(
+            body_30["generationConfig"].get("thinkingConfig"),
+            {"thinkingLevel": "MINIMAL", "includeThoughts": False},
+        )
+        body_25 = gemini_matcher._gemini_request_body("hi", "gemini-2.5-flash-lite")
+        self.assertNotIn("thinkingConfig", body_25["generationConfig"])
+        body_default = gemini_matcher._gemini_request_body("hi")
+        self.assertNotIn("thinkingConfig", body_default["generationConfig"])
+
 
 if __name__ == "__main__":
     unittest.main()

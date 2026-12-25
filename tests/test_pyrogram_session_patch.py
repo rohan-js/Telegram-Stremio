@@ -135,31 +135,49 @@ class SweepSessionResultsTests(unittest.TestCase):
 class ApplyPatchesTests(unittest.TestCase):
     def test_apply_is_idempotent_and_patches_session_send(self):
         self.assertTrue(pp.apply_patches())
-        self.assertIs(Session.send, pp.send_with_results_cleanup)
         first = Session.send
         self.assertTrue(pp.apply_patches())
         self.assertIs(Session.send, first)
 
-        from pyrogram.session.internals.msg_factory import MsgFactory as MF
+        if pp._NATIVE_CLEANUP:
+            # Kurigram 2.2+ pops Session.results in a finally block natively.
+            self.assertFalse(getattr(Session, "_zs_send_patched", False))
+        else:
+            self.assertIs(Session.send, pp.send_with_results_cleanup)
+            from pyrogram.session.internals.msg_factory import MsgFactory as MF
 
-        self.assertTrue(getattr(MF, "_zs_hooked", False))
+            self.assertTrue(getattr(MF, "_zs_hooked", False))
 
 
 class RealSessionIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_cancelled_real_send_leaves_no_results_entry(self):
         pp.apply_patches()
+        import inspect
         from pyrogram.raw.functions import Ping
+
+        class _FakeClient:
+            server_time = time.time()
 
         sess = Session.__new__(Session)
         sess.results = {}
-        sess.msg_factory = MsgFactory()
+        if "client" in inspect.signature(MsgFactory.__init__).parameters:
+            sess.client = _FakeClient()
+            sess.msg_factory = MsgFactory(sess.client)
+            sess._current_salt = lambda _t: 0
+        else:
+            sess.msg_factory = MsgFactory()
         sess.salt = 0
         sess.session_id = b"12345678"
         sess.auth_key = os.urandom(256)
         sess.auth_key_id = os.urandom(8)
         sess.loop = asyncio.get_running_loop()
 
+        class _Proto:
+            crypto_executor = None
+
         class _Conn:
+            protocol = _Proto()
+
             async def send(self, payload):
                 return None
 

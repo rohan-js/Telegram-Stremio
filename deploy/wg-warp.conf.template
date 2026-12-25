@@ -1,0 +1,22 @@
+# WireGuard WARP / private mesh template for policy-routed fwmark egress.
+# Copy to /etc/wireguard/wg-warp.conf (mode 0600) and replace ALL <PLACEHOLDER> values.
+# NEVER commit real private keys or endpoint secrets to git.
+
+[Interface]
+PrivateKey = <WG_PRIVATE_KEY>
+Address = 10.77.0.1/24
+MTU = 1280
+# Use a dedicated routing table so only sockets marked with fwmark 0x1 traverse this tunnel.
+Table = off
+
+PostUp = ip rule add fwmark 0x1 table 100 priority 100 || true
+PostUp = ip route replace default dev %i table 100
+PostDown = ip rule del fwmark 0x1 table 100 priority 100 || true
+PostDown = ip route flush table 100 || true
+
+[Peer]
+# Primary WARP or secondary fetch-worker peer
+PublicKey = <WG_PEER_PUBLIC_KEY>
+AllowedIPs = 10.77.0.2/32, 0.0.0.0/0
+Endpoint = <WG_PEER_ENDPOINT_HOST>:<WG_PEER_ENDPOINT_PORT>
+PersistentKeepalive = 25

@@ -1807,8 +1807,19 @@ async def get_streams(
             stream_hints = {}
             if episode_group:
                 stream_hints["bingeGroup"] = episode_group
-            if size_bytes > 0:
-                stream_hints["videoSize"] = size_bytes
+            video_size_hint = quality.get("video_size") or size_bytes
+            try:
+                if video_size_hint and int(video_size_hint) > 0:
+                    stream_hints["videoSize"] = int(video_size_hint)
+            except (TypeError, ValueError):
+                if size_bytes > 0:
+                    stream_hints["videoSize"] = size_bytes
+            hint_filename = quality.get("filename") or filename
+            if hint_filename:
+                stream_hints["filename"] = str(hint_filename)
+            video_hash = quality.get("video_hash")
+            if video_hash:
+                stream_hints["videoHash"] = str(video_hash).lower()
             episode_hints = stream_hints or None
 
             stream_name, stream_title = format_stream_details(
@@ -1902,7 +1913,7 @@ async def get_streams(
                     "url": proxy_url,
                     "size_bytes": size_bytes,
                     "_recommended": bool(quality.get("recommended")),
-                    **({"behaviorHints": episode_hints} if episode_hints else {}),
+                    **({"behaviorHints": dict(episode_hints)} if episode_hints else {}),
                 })
                 streams.append({
                     "name": f"{stream_name} (Direct)",

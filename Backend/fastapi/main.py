@@ -1,3 +1,4 @@
+from urllib.parse import urlparse
 from fastapi import FastAPI, Request, Form, Depends, Query, Body
 from fastapi.responses import HTMLResponse, RedirectResponse, Response, JSONResponse
 try:
@@ -88,7 +89,55 @@ app = FastAPI(
 )
 
 # --- Middleware Setup ---
-app.add_middleware(SessionMiddleware, secret_key=Telegram.SESSION_SECRET)
+_CSRF_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+_CSRF_EXACT_OR_SUBPATH = ("/api/admin", "/api/media", "/api/iptv")
+_CSRF_PREFIXES = ("/api/custom-catalogs", "/api/tokens")
+
+
+def _is_csrf_protected_path(path: str) -> bool:
+    for prefix in _CSRF_EXACT_OR_SUBPATH:
+        if path == prefix or path.startswith(prefix + "/"):
+            return True
+    return any(path.startswith(prefix) for prefix in _CSRF_PREFIXES)
+
+
+@app.middleware("http")
+async def csrf_origin_check(request: Request, call_next):
+    if request.method in _CSRF_METHODS and _is_csrf_protected_path(request.url.path):
+        has_auth_header = bool(request.headers.get("authorization"))
+        has_cookie = bool(request.cookies.get("session") or request.headers.get("cookie"))
+        if not has_auth_header and has_cookie:
+            allowed_hosts = set()
+            host = (request.headers.get("host") or "").strip().lower()
+            if host:
+                allowed_hosts.add(host)
+            base_netloc = urlparse(str(Telegram.BASE_URL or "")).netloc.strip().lower()
+            if base_netloc:
+                allowed_hosts.add(base_netloc)
+
+            origin = (request.headers.get("origin") or "").strip()
+            referer = (request.headers.get("referer") or "").strip()
+            sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+
+            if origin:
+                origin_netloc = urlparse(origin).netloc.strip().lower()
+                if not origin_netloc or origin_netloc not in allowed_hosts:
+                    return JSONResponse({"detail": "Cross-origin request forbidden"}, status_code=403)
+            elif referer:
+                referer_netloc = urlparse(referer).netloc.strip().lower()
+                if not referer_netloc or referer_netloc not in allowed_hosts:
+                    return JSONResponse({"detail": "Cross-origin request forbidden"}, status_code=403)
+            elif sec_fetch_site == "cross-site":
+                return JSONResponse({"detail": "Cross-origin request forbidden"}, status_code=403)
+    return await call_next(request)
+
+
+app.add_middleware(
+    SessionMiddleware,
+    secret_key=Telegram.SESSION_SECRET,
+    same_site="lax",
+    https_only=str(Telegram.BASE_URL or "").lower().startswith("https://"),
+)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[

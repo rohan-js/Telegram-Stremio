@@ -241,7 +241,8 @@ async def create_tracking_backup(db, *, reason: str = "scheduled") -> dict:
                             continue
                         seen_collections.add(dedupe_key)
                     count = 0
-                    async for doc in store[name].find({}):
+                    query = {"_id": {"$ne": "user_session"}} if (db_name == "tracking" and name == "state") else {}
+                    async for doc in store[name].find(query):
                         payload = {"database": db_name, "collection": name, "document": doc}
                         fh.write(json.dumps(payload, default=_json_default, ensure_ascii=False) + "\n")
                         count += 1

@@ -1,5 +1,7 @@
+import asyncio
 import ipaddress
 import re
+import socket
 from urllib.parse import urljoin, urlparse
 
 import httpx
@@ -44,25 +46,74 @@ def _ensure_proxy_access(token_data: dict) -> None:
         raise HTTPException(status_code=429, detail="Streaming limit reached")
 
 
+_DISALLOWED_NETWORKS = (
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("10.77.0.0/30"),
+)
+_MAX_IPTV_REDIRECTS = 5
+_REDIRECT_STATUS_CODES = {301, 302, 303, 307, 308}
+
+
+def _is_disallowed_ip(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if getattr(address, "ipv4_mapped", None) is not None:
+        address = address.ipv4_mapped
+    if (
+        address.is_private
+        or address.is_loopback
+        or address.is_link_local
+        or address.is_multicast
+        or address.is_reserved
+        or address.is_unspecified
+    ):
+        return True
+    return any(address in net for net in _DISALLOWED_NETWORKS)
+
+
 def _safe_target_url(url: str) -> str:
     parsed = urlparse(str(url or ""))
     if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
         raise HTTPException(status_code=400, detail="Unsupported IPTV URL")
-    hostname = parsed.hostname.lower()
+    hostname = parsed.hostname.lower().rstrip(".")
     if hostname in {"localhost", "localhost.localdomain"}:
         raise HTTPException(status_code=400, detail="Invalid IPTV host")
     try:
         address = ipaddress.ip_address(hostname)
-        if (
-            address.is_private
-            or address.is_loopback
-            or address.is_link_local
-            or address.is_multicast
-            or address.is_reserved
-        ):
-            raise HTTPException(status_code=400, detail="Invalid IPTV host")
     except ValueError:
-        pass
+        return url
+    if _is_disallowed_ip(address):
+        raise HTTPException(status_code=400, detail="Invalid IPTV host")
+    return url
+
+
+async def _validate_target_url(url: str) -> str:
+    url = _safe_target_url(url)
+    parsed = urlparse(url)
+    hostname = parsed.hostname.lower().rstrip(".")
+    try:
+        address = ipaddress.ip_address(hostname)
+    except ValueError:
+        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+        try:
+            addrinfo = await asyncio.to_thread(
+                socket.getaddrinfo, hostname, port, type=socket.SOCK_STREAM
+            )
+        except OSError as exc:
+            raise HTTPException(status_code=400, detail="Invalid IPTV host") from exc
+        if not addrinfo:
+            raise HTTPException(status_code=400, detail="Invalid IPTV host")
+        for info in addrinfo:
+            sockaddr = info[4]
+            if not sockaddr:
+                continue
+            try:
+                resolved_ip = ipaddress.ip_address(sockaddr[0])
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail="Invalid IPTV host") from exc
+            if _is_disallowed_ip(resolved_ip):
+                raise HTTPException(status_code=400, detail="Invalid IPTV host")
+    else:
+        if _is_disallowed_ip(address):
+            raise HTTPException(status_code=400, detail="Invalid IPTV host")
     return url
 
 
@@ -142,24 +193,43 @@ async def _proxy(
     target_url: str,
     source: dict,
 ):
-    target_url = _safe_target_url(target_url)
+    current_url = await _validate_target_url(target_url)
     client = httpx.AsyncClient(
         timeout=httpx.Timeout(Telegram.IPTV_PROXY_TIMEOUT_SEC),
-        follow_redirects=True,
+        follow_redirects=False,
     )
-    method = request.method.upper()
+    req_method = request.method.upper()
+    send_method = req_method
     headers = _request_headers(request, source)
 
     try:
-        upstream_request = client.build_request(method, target_url, headers=headers)
-        upstream = await client.send(upstream_request, stream=True)
-        if method == "HEAD" and upstream.status_code in {405, 501}:
-            await upstream.aclose()
-            headers["Range"] = "bytes=0-0"
-            upstream_request = client.build_request("GET", target_url, headers=headers)
+        upstream = None
+        for hop in range(_MAX_IPTV_REDIRECTS + 1):
+            upstream_request = client.build_request(send_method, current_url, headers=headers)
             upstream = await client.send(upstream_request, stream=True)
+            if send_method == "HEAD" and upstream.status_code in {405, 501}:
+                await upstream.aclose()
+                headers["Range"] = "bytes=0-0"
+                send_method = "GET"
+                upstream_request = client.build_request(send_method, current_url, headers=headers)
+                upstream = await client.send(upstream_request, stream=True)
+            if upstream.status_code in _REDIRECT_STATUS_CODES:
+                location = upstream.headers.get("location")
+                if not location:
+                    break
+                if hop >= _MAX_IPTV_REDIRECTS:
+                    await upstream.aclose()
+                    raise HTTPException(status_code=502, detail="Too many IPTV redirects")
+                next_url = urljoin(current_url, location)
+                status_code = upstream.status_code
+                await upstream.aclose()
+                current_url = await _validate_target_url(next_url)
+                if status_code == 303 and send_method not in {"GET", "HEAD"}:
+                    send_method = "GET"
+                continue
+            break
 
-        if method == "HEAD":
+        if req_method == "HEAD":
             response_headers = _response_headers(upstream)
             status_code = upstream.status_code
             await upstream.aclose()

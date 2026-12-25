@@ -99,7 +99,14 @@ async def set_theme(request: Request, theme: str = Form(None)):
     if theme and theme in get_all_themes():
         request.session["theme"] = theme
         response = RedirectResponse(url=request.headers.get("referer", "/"), status_code=302)
-        response.set_cookie("theme", theme, max_age=365 * 24 * 3600, samesite="lax")
+        response.set_cookie(
+            "theme",
+            theme,
+            max_age=365 * 24 * 3600,
+            samesite="lax",
+            httponly=False,
+            secure=str(Telegram.BASE_URL or "").lower().startswith("https://"),
+        )
         return response
     return RedirectResponse(url=request.headers.get("referer", "/"), status_code=302)
 

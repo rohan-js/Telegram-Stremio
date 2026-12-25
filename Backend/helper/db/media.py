@@ -205,6 +205,7 @@ class MediaCrudMixin:
             sources=metadata_info.get("sources"),
             filename=metadata_info.get("filename") or name,
             video_size=metadata_info.get("video_size"),
+            video_hash=metadata_info.get("video_hash"),
             origin_chat_id=metadata_info.get("origin_chat_id") or (int(f"-100{channel}") if metadata_info.get("source_type", "telegram") == "telegram" else None),
             origin_msg_id=metadata_info.get("origin_msg_id") or (int(msg_id) if metadata_info.get("source_type", "telegram") == "telegram" else None),
             torrent_private=bool(metadata_info.get("torrent_private", False)),
@@ -1946,3 +1947,124 @@ def _pick_telegram_quality(qualities: list) -> Optional[tuple]:
                 except (TypeError, ValueError):
                     continue
     return None
+
+
+REGIONAL_AUDIO_CODES = {"ml", "ta", "hi", "te", "kn", "mr", "bn"}
+
+
+def _quality_resolution_tier(quality: dict) -> str:
+    text = f"{quality.get('quality') or ''} {quality.get('filename') or ''} {quality.get('name') or ''}".lower()
+    if "2160" in text or "4k" in text or "uhd" in text:
+        return "2160p"
+    if "1080" in text or "fhd" in text:
+        return "1080p"
+    if "720" in text or "hd" in text:
+        return "720p"
+    if "480" in text or "sd" in text:
+        return "480p"
+    if "360" in text:
+        return "360p"
+    return "other"
+
+
+def _quality_audio_slot(quality: dict) -> str:
+    from Backend.helper.metadata_matcher import extract_languages_from_title
+
+    langs: set[str] = set()
+    media_info = quality.get("media_info")
+    if isinstance(media_info, dict):
+        raw_langs = media_info.get("audio_languages") or media_info.get("languages")
+        if isinstance(raw_langs, (list, tuple, set)):
+            for entry in raw_langs:
+                code = str(entry or "").strip().lower()
+                if code:
+                    langs.add(code)
+    if not langs:
+        hint_text = " ".join(
+            str(quality.get(field) or "")
+            for field in ("filename", "name", "quality_note")
+        )
+        for code in extract_languages_from_title(hint_text):
+            langs.add(code)
+    if not langs:
+        return "unknown"
+    return "+".join(sorted(langs))
+
+
+def _quality_dedupe_rank(quality: dict) -> tuple:
+    source_type = str(quality.get("source_type") or "telegram").lower()
+    source_priority = {
+        "local_vps": 3,
+        "telegram": 2,
+        "torrent": 1,
+    }.get(source_type, 0)
+    size_bytes = 0
+    for key in ("video_size", "file_size", "local_size"):
+        val = quality.get(key)
+        if val:
+            try:
+                size_bytes = int(val)
+                break
+            except (TypeError, ValueError):
+                pass
+    return (
+        1 if quality.get("recommended") else 0,
+        source_priority,
+        1 if quality.get("video_hash") else 0,
+        0 if quality.get("flagged_duplicate") else 1,
+        size_bytes,
+    )
+
+
+def apply_audio_slot_dedupe(qualities: list[dict]) -> dict:
+    """Non-destructive audio-slot-protected duplicate auto-hiding.
+
+    Never deletes entries and never allows an English-only (or unknown-audio)
+    stream to hide a regional-audio stream (``ml``, ``ta``, ``hi``, ``te``,
+    ``kn``, ``mr``, ``bn``). Only strictly lower-ranked duplicates inside the
+    exact same ``(resolution_tier, audio_slot)`` bucket are marked
+    ``hidden_from_stremio=True`` and ``flagged_duplicate=True``.
+    """
+    buckets: dict[tuple[str, str], list[dict]] = {}
+    for quality in qualities or []:
+        if not isinstance(quality, dict):
+            continue
+        if quality.get("is_dead") or quality.get("hidden_from_stremio"):
+            continue
+        bucket_key = (_quality_resolution_tier(quality), _quality_audio_slot(quality))
+        buckets.setdefault(bucket_key, []).append(quality)
+
+    kept_ids: list[str] = []
+    hidden_ids: list[str] = []
+    bucket_report: dict[str, dict] = {}
+
+    for (res_tier, audio_slot), items in buckets.items():
+        if not items:
+            continue
+        ranked = sorted(items, key=_quality_dedupe_rank, reverse=True)
+        best_rank = _quality_dedupe_rank(ranked[0])
+        bucket_kept: list[str] = []
+        bucket_hidden: list[str] = []
+
+        for item in ranked:
+            item_id = str(item.get("id") or item.get("filename") or item.get("name") or "")
+            if _quality_dedupe_rank(item) < best_rank:
+                item["hidden_from_stremio"] = True
+                item["flagged_duplicate"] = True
+                hidden_ids.append(item_id)
+                bucket_hidden.append(item_id)
+            else:
+                kept_ids.append(item_id)
+                bucket_kept.append(item_id)
+
+        bucket_report[f"{res_tier}|{audio_slot}"] = {
+            "kept_ids": bucket_kept,
+            "hidden_ids": bucket_hidden,
+        }
+
+    return {
+        "kept_ids": kept_ids,
+        "hidden_ids": hidden_ids,
+        "buckets": bucket_report,
+        "total_hidden": len(hidden_ids),
+    }

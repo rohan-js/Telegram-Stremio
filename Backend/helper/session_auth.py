@@ -1,3 +1,5 @@
+import base64
+import os
 import secrets
 import time
 
@@ -16,11 +18,88 @@ import Backend.pyrofork.bot as botmod
 from Backend import db
 from Backend.config import Telegram
 from Backend.helper import global_search, task_manager
-from Backend.helper.encrypt import decode_string, encode_string
+from Backend.helper.encrypt import decode_string as _legacy_decode_string
 from Backend.logger import LOGGER
 
 _PENDING = {}
 _PENDING_TTL = 600
+_ENC_PREFIX = "v2:aesgcm:"
+_HKDF_INFO = b"tg-stremio-user-session-v1"
+_NONCE_LEN = 12
+
+
+def _derive_session_key(*, warn_fallback: bool = False) -> bytes:
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+    master = (os.getenv("USERBOT_KEY_MASTER") or "").strip()
+    if master:
+        raw_secret = master
+    else:
+        fallback = (os.getenv("SESSION_SECRET") or "").strip()
+        if not fallback:
+            raise RuntimeError(
+                "USERBOT_KEY_MASTER or SESSION_SECRET must be set to encrypt/decrypt userbot sessions."
+            )
+        if warn_fallback:
+            LOGGER.warning(
+                "[SESSION] USERBOT_KEY_MASTER is unset; deriving userbot session key from SESSION_SECRET."
+            )
+        raw_secret = fallback
+
+    hkdf = HKDF(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=None,
+        info=_HKDF_INFO,
+    )
+    return hkdf.derive(raw_secret.encode("utf-8"))
+
+
+def _encrypt_session_blob(session_string: str, *, warn_fallback: bool = True) -> str:
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    key = _derive_session_key(warn_fallback=warn_fallback)
+    nonce = os.urandom(_NONCE_LEN)
+    ciphertext = AESGCM(key).encrypt(nonce, session_string.encode("utf-8"), _ENC_PREFIX.encode("ascii"))
+    payload = base64.urlsafe_b64encode(nonce + ciphertext).decode("ascii")
+    return _ENC_PREFIX + payload
+
+
+def _decrypt_session_blob(blob: str) -> str:
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+    if not isinstance(blob, str) or not blob.startswith(_ENC_PREFIX):
+        raise ValueError("Unsupported or non-encrypted session blob format.")
+    raw_b64 = blob[len(_ENC_PREFIX):]
+    data = base64.urlsafe_b64decode(raw_b64.encode("ascii"))
+    if len(data) <= _NONCE_LEN:
+        raise ValueError("Encrypted session blob is truncated.")
+    nonce, ciphertext = data[:_NONCE_LEN], data[_NONCE_LEN:]
+    key = _derive_session_key(warn_fallback=False)
+    plaintext = AESGCM(key).decrypt(nonce, ciphertext, _ENC_PREFIX.encode("ascii"))
+    return plaintext.decode("utf-8")
+
+
+async def _load_session_string(blob: str, *, migrate: bool = True) -> str:
+    if not isinstance(blob, str) or not blob:
+        return ""
+    if blob.startswith(_ENC_PREFIX):
+        return _decrypt_session_blob(blob)
+    legacy = await _legacy_decode_string(blob)
+    if not isinstance(legacy, str) or not legacy:
+        raise ValueError("Legacy session blob did not decode to a valid session string.")
+    if migrate:
+        try:
+            migrated = _encrypt_session_blob(legacy, warn_fallback=True)
+            await db.dbs["tracking"]["state"].update_one(
+                {"_id": "user_session"},
+                {"$set": {"session": migrated}},
+            )
+            LOGGER.info("[SESSION] Auto-migrated legacy userbot session to AES-256-GCM.")
+        except Exception as exc:
+            LOGGER.warning(f"[SESSION] Legacy session auto-migration skipped: {exc}")
+    return legacy
 
 
 async def _cleanup_pending():
@@ -48,7 +127,7 @@ def _profile(me) -> dict:
 
 
 async def _store_session(session_string: str, profile: dict) -> None:
-    encoded = await encode_string(session_string)
+    encoded = _encrypt_session_blob(session_string, warn_fallback=True)
     doc = {
         "session": encoded,
         "active": True,
@@ -69,8 +148,9 @@ async def get_active_session_string() -> str:
     if not doc or not doc.get("active") or not doc.get("session"):
         return ""
     try:
-        return await decode_string(doc["session"])
-    except Exception:
+        return await _load_session_string(doc["session"], migrate=True)
+    except Exception as exc:
+        LOGGER.warning(f"[SESSION] Failed to decrypt stored userbot session: {exc}")
         return ""
 
 
@@ -199,8 +279,9 @@ async def reconnect_session() -> dict:
     doc = await _read_stored()
     if doc and doc.get("session"):
         try:
-            session_string = await decode_string(doc["session"])
-        except Exception:
+            session_string = await _load_session_string(doc["session"], migrate=True)
+        except Exception as exc:
+            LOGGER.warning(f"[SESSION] Failed to decrypt stored session for reconnect: {exc}")
             session_string = None
     if not session_string:
         raise ValueError("No stored session to reconnect.")

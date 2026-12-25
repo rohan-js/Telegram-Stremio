@@ -54,6 +54,20 @@ LANGUAGE_CODE_ALIASES = {
 }
 
 
+INDIAN_LANGUAGE_CODES = {
+    "ml", "ta", "hi", "te", "kn", "mr", "bn", "pa", "gu", "or", "as",
+}
+
+
+def collapse_indic_vowels(value: str | None) -> str:
+    """Collapse common Indic romanization vowel doubling (aa->a, ee->i, oo->u)."""
+    text = (value or "").lower()
+    text = re.sub(r"aa", "a", text)
+    text = re.sub(r"ee", "i", text)
+    text = re.sub(r"oo", "u", text)
+    return text
+
+
 def extract_languages_from_title(value: str | None) -> list[str]:
     """Extract ISO 639-1 language codes hinted in a release filename."""
     langs: list[str] = []
@@ -76,6 +90,7 @@ class MatchIntent:
     season_pack: bool = False
     quality: str | None = None
     languages: list[str] | None = None
+    container_languages: list[str] | None = None
 
 
 @dataclass
@@ -357,16 +372,46 @@ def title_similarity(left: str | None, right: str | None) -> float:
         return 100.0
     if fuzz:
         if len(left_norm.split()) <= 1 or len(right_norm.split()) <= 1:
-            return float(max(
+            base = float(max(
                 fuzz.ratio(left_norm, right_norm),
                 fuzz.token_sort_ratio(left_norm, right_norm),
             ))
-        return float(max(
-            fuzz.ratio(left_norm, right_norm),
-            fuzz.token_sort_ratio(left_norm, right_norm),
-            fuzz.token_set_ratio(left_norm, right_norm),
-        ))
-    return SequenceMatcher(None, left_norm, right_norm).ratio() * 100.0
+        else:
+            base = float(max(
+                fuzz.ratio(left_norm, right_norm),
+                fuzz.token_sort_ratio(left_norm, right_norm),
+                fuzz.token_set_ratio(left_norm, right_norm),
+            ))
+    else:
+        base = SequenceMatcher(None, left_norm, right_norm).ratio() * 100.0
+
+    # Secondary fuzzy boost for Indic vowel-transliteration variants (aa->a, ee->i, oo->u).
+    left_collapsed = collapse_indic_vowels(left_norm)
+    right_collapsed = collapse_indic_vowels(right_norm)
+    if (
+        left_collapsed
+        and right_collapsed
+        and (left_collapsed != left_norm or right_collapsed != right_norm)
+    ):
+        if left_collapsed == right_collapsed:
+            return max(base, 96.0)
+        if fuzz:
+            if len(left_collapsed.split()) <= 1 or len(right_collapsed.split()) <= 1:
+                collapsed_score = float(max(
+                    fuzz.ratio(left_collapsed, right_collapsed),
+                    fuzz.token_sort_ratio(left_collapsed, right_collapsed),
+                ))
+            else:
+                collapsed_score = float(max(
+                    fuzz.ratio(left_collapsed, right_collapsed),
+                    fuzz.token_sort_ratio(left_collapsed, right_collapsed),
+                    fuzz.token_set_ratio(left_collapsed, right_collapsed),
+                ))
+        else:
+            collapsed_score = SequenceMatcher(None, left_collapsed, right_collapsed).ratio() * 100.0
+        return max(base, min(collapsed_score, 95.0))
+
+    return base
 
 
 def is_generic_title(title: str | None) -> bool:
@@ -428,10 +473,25 @@ def _language_score(intent_langs: list[str] | None, candidate_lang: str | None) 
     return 0.0
 
 
+def _indic_language_conflict(left: MatchCandidate | None, right: MatchCandidate | None) -> bool:
+    """True when top-2 distinct candidates differ in original_language for an Indian title."""
+    if not left or not right:
+        return False
+    left_lang = (left.original_language or "").strip().lower()
+    right_lang = (right.original_language or "").strip().lower()
+    if not left_lang or not right_lang or left_lang == right_lang:
+        return False
+    return left_lang in INDIAN_LANGUAGE_CODES or right_lang in INDIAN_LANGUAGE_CODES
+
+
 def choose_best_candidate(intent: MatchIntent, candidates: list[MatchCandidate]) -> MatchDecision:
     scored: list[tuple[float, float, str | None, MatchCandidate]] = []
     rejected_reason = "metadata_no_candidates"
-    intent_langs = [lang.strip().lower() for lang in (intent.languages or []) if lang]
+    intent_langs: list[str] = []
+    for raw_lang in list(intent.languages or []) + list(intent.container_languages or []):
+        lang = str(raw_lang or "").strip().lower()
+        if lang and lang not in intent_langs:
+            intent_langs.append(lang)
 
     for candidate in candidates:
         reason = None
@@ -504,10 +564,17 @@ def choose_best_candidate(intent: MatchIntent, candidates: list[MatchCandidate])
     ):
         weak_reason = "metadata_ambiguous_match"
 
-    if weak_reason:
-        return MatchDecision(True, top, top_score, f"accepted_low_confidence:{weak_reason}", public)
+    extra: dict | None = None
+    if _indic_language_conflict(top, second_candidate):
+        extra = {
+            "force_llm_rerank": True,
+            "rerank_hint": "indic_language_conflict",
+        }
 
-    return MatchDecision(True, top, top_score, "accepted", public)
+    if weak_reason:
+        return MatchDecision(True, top, top_score, f"accepted_low_confidence:{weak_reason}", public, extra)
+
+    return MatchDecision(True, top, top_score, "accepted", public, extra)
 
 
 def decision_metadata(decision: MatchDecision, intent: MatchIntent) -> dict:

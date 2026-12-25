@@ -26,6 +26,21 @@ jobs:
       - name: Install dependencies (locked)
         run: uv sync --locked
 
+      - name: Ensure orjson is excluded
+        run: |
+          OUT=$(uv tree --frozen --invert --package orjson)
+          if [ -n "$OUT" ]; then
+            echo "ERROR: orjson is still present in dependency tree:"
+            echo "$OUT"
+            exit 1
+          fi
+
+      - name: Verify launch_readiness.html SHA-256
+        run: |
+          h=$(sha256sum Backend/fastapi/templates/launch_readiness.html | awk '{print $1}')
+          echo "launch_readiness.html sha256=$h"
+          test "$h" = "bfb5ff3c74a2e2123393271f2baad5f955e3d54ead033d6164bab66fa2e64536" || test "$h" = "e87cfaeb053e665b98780a79bc47a8c83419ad0c4ea8d079680dc5d11862b0c4"
+
       - name: Compile check
         run: uv run python -m compileall -q Backend tests
 
@@ -239,8 +254,27 @@ jobs:
           print("UI geometry checks passed!")
           EOF
 
+  go-test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: dataplane
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache-dependency-path: dataplane/go.mod
+
+      - name: Vet and test Go dataplane
+        run: |
+          go vet ./...
+          go test -race -v ./...
+
   build-push:
-    needs: test
+    needs: [test, go-test]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:

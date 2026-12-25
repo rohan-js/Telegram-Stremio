@@ -269,8 +269,8 @@ class Telegram:
     GEMINI_MATCHER_MODEL = getenv("GEMINI_MATCHER_MODEL", "gemini-3.1-flash-lite").strip()
     GEMINI_MATCHER_FALLBACK_MODEL = getenv("GEMINI_MATCHER_FALLBACK_MODEL", "gemini-2.5-flash-lite").strip()
     GROQ_API_KEY = getenv("GROQ_API_KEY", "").strip()
-    GROQ_MATCHER_MODEL = getenv("GROQ_MATCHER_MODEL", "llama-3.1-8b-instant").strip()
-    GROQ_MATCHER_FALLBACK_MODEL = getenv("GROQ_MATCHER_FALLBACK_MODEL", "llama-3.3-70b-versatile").strip()
+    GROQ_MATCHER_MODEL = getenv("GROQ_MATCHER_MODEL", "openai/gpt-oss-20b").strip()
+    GROQ_MATCHER_FALLBACK_MODEL = getenv("GROQ_MATCHER_FALLBACK_MODEL", "openai/gpt-oss-120b").strip()
     try:
         GEMINI_MATCHER_TIMEOUT_SECONDS = max(0.1, float(getenv("GEMINI_MATCHER_TIMEOUT_SECONDS", "0.9") or 0.9))
     except Exception:

@@ -1,0 +1,32 @@
+[Unit]
+Description=Telegram-Stremio secondary VPS MTProto fetch worker
+After=network-online.target wg-quick@wg-warp.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+EnvironmentFile=-/home/ubuntu/telegram-stremio/config.env
+Environment=TG_WORKER_ADDR=10.77.0.2:9001
+Environment=TG_FWMARK=1
+Environment=TG_SHUTDOWN_TIMEOUT=10s
+ExecStart=/usr/local/bin/tg-fetch-worker
+Restart=always
+RestartSec=3
+TimeoutStopSec=15
+
+# Low-RAM guardrails (Oracle E2.1.Micro)
+MemoryMax=192M
+CPUQuota=120%
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+
+[Install]
+WantedBy=multi-user.target

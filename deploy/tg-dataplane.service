@@ -1,0 +1,35 @@
+[Unit]
+Description=Telegram-Stremio Go dataplane (Unix socket streaming & probe service)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+RuntimeDirectory=tg-stremio
+RuntimeDirectoryMode=0750
+EnvironmentFile=-/home/ubuntu/telegram-stremio/config.env
+Environment=TG_DATAPLANE_SOCK=/run/tg-stremio/dataplane.sock
+Environment=TG_FWMARK=1
+Environment=TG_SHUTDOWN_TIMEOUT=15s
+ExecStart=/usr/local/bin/tg-dataplane
+Restart=always
+RestartSec=3
+TimeoutStopSec=20
+
+# Low-RAM guardrails (Oracle E2.1.Micro)
+MemoryMax=192M
+CPUQuota=120%
+
+# Hardening (keep NET_ADMIN/NET_RAW available if fwmark socket option is enforced)
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/run/tg-stremio /mnt/stremio-downloads/cache
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+
+[Install]
+WantedBy=multi-user.target
