@@ -1010,12 +1010,23 @@ class ByteStreamer:
             test_mode = await self.client.storage.test_mode()
             current_dc = await self.client.storage.dc_id()
 
-            if dc != current_dc:
-                auth_key = await Auth(self.client, dc, test_mode).create()
+            if hasattr(self.client, "get_dc_option"):
+                dc_option = await self.client.get_dc_option(
+                    dc, is_media=True, ipv6=bool(getattr(self.client, "ipv6", False)), is_cdn=False
+                )
+                server_address = dc_option.ip_address
+                port = dc_option.port
+                if dc != current_dc:
+                    auth_key = await Auth(self.client, dc, server_address, port, test_mode).create()
+                else:
+                    auth_key = await self.client.storage.auth_key()
+                session = Session(self.client, dc, server_address, port, auth_key, test_mode, is_media=True)
             else:
-                auth_key = await self.client.storage.auth_key()
-
-            session = Session(self.client, dc, auth_key, test_mode, is_media=True)
+                if dc != current_dc:
+                    auth_key = await Auth(self.client, dc, test_mode).create()
+                else:
+                    auth_key = await self.client.storage.auth_key()
+                session = Session(self.client, dc, auth_key, test_mode, is_media=True)
             session.no_updates = True
             session.timeout = 30
             session.sleep_threshold = 60
@@ -1275,8 +1286,17 @@ class ByteStreamer:
                 return cdn_session
 
             test_mode = await self.client.storage.test_mode()
-            auth_key = await Auth(self.client, dc_id, test_mode).create()
-            cdn_session = Session(self.client, dc_id, auth_key, test_mode, is_media=True, is_cdn=True)
+            if hasattr(self.client, "get_dc_option"):
+                dc_option = await self.client.get_dc_option(
+                    dc_id, is_media=True, ipv6=bool(getattr(self.client, "ipv6", False)), is_cdn=True
+                )
+                server_address = dc_option.ip_address
+                port = dc_option.port
+                auth_key = await Auth(self.client, dc_id, server_address, port, test_mode).create()
+                cdn_session = Session(self.client, dc_id, server_address, port, auth_key, test_mode, is_media=True, is_cdn=True)
+            else:
+                auth_key = await Auth(self.client, dc_id, test_mode).create()
+                cdn_session = Session(self.client, dc_id, auth_key, test_mode, is_media=True, is_cdn=True)
             cdn_session.no_updates = True
             cdn_session.timeout = 30
             cdn_session.sleep_threshold = 60
