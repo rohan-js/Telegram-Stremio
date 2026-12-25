@@ -514,7 +514,7 @@ func ProbeEBML(head []byte) (MediaInfo, bool) {
 	off = ebmlEnd
 
 	// Locate Segment element.
-	id, sz, unknown, hdrSize, ok = readEBMLElementHeader(head, off)
+	id, sz, unknown, hdrSize, ok := readEBMLElementHeader(head, off)
 	if !ok || id != idSegment {
 		return info, true
 	}
