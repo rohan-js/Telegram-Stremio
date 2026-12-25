@@ -6,8 +6,6 @@ import (
 	"net"
 	"syscall"
 	"time"
-
-	"golang.org/x/sys/unix"
 )
 
 // MarkedDialer returns a net.Dialer whose sockets are tagged with SO_MARK=fwmark
@@ -22,7 +20,7 @@ func MarkedDialer(fwmark int) *net.Dialer {
 			}
 			var sockErr error
 			if err := c.Control(func(fd uintptr) {
-				sockErr = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_MARK, fwmark)
+				sockErr = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_MARK, fwmark)
 			}); err != nil {
 				return err
 			}
