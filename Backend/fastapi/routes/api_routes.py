@@ -10,11 +10,6 @@ from datetime import datetime
 from typing import Optional
 from fastapi import Request, Query, HTTPException, Response
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
-try:
-    import orjson  # noqa: F401
-    from fastapi.responses import ORJSONResponse as _JSONResponse
-except ImportError:
-    _JSONResponse = JSONResponse
 import Backend.pyrofork.bot as botmod
 from pyrogram.errors import FloodWait
 from pyrogram.enums.chat_member_status import ChatMemberStatus
@@ -479,7 +474,7 @@ async def get_wrapped_api(token: str):
     stats = await db.get_wrapped_stats(token)
     if not stats:
         raise HTTPException(status_code=404, detail="No data")
-    return _JSONResponse(stats)
+    return JSONResponse(stats)
 
 
 async def get_admin_logs_api(max_bytes: int = 200_000) -> dict:
@@ -551,7 +546,7 @@ async def get_tv_nfo_api(imdb_id: str, season: Optional[int] = None, episode: Op
 
 
 async def export_config_api():
-    return _JSONResponse(
+    return JSONResponse(
         await export_config(),
         headers={"Content-Disposition": "attachment; filename=telegram-stremio-config-backup.json"},
     )

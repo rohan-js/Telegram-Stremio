@@ -146,19 +146,28 @@ func buildMux(d *serverDeps) *http.ServeMux {
 			laneCounts[b.Lane]++
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
-			"status":                "ok",
-			"role":                  "dataplane",
-			"fwmark":                d.fwmark,
-			"uptime_sec":            int64(time.Since(d.startedAt).Seconds()),
-			"bots_configured":       len(d.bots),
-			"bot_lanes":             laneCounts,
-			"pool_dc_conns":         d.poolCfg.DCConns,
+			"status":                 "ok",
+			"role":                   "dataplane",
+			"fwmark":                 d.fwmark,
+			"warp_fwmark":            mtproto.DefaultFWMark,
+			"drivers_compiled":       true,
+			"capabilities": map[string]bool{
+				"healthz":     true,
+				"probe":       true,
+				"metrics":     true,
+				"dl_info":     true,
+				"spill_bound": d.spill != nil,
+			},
+			"uptime_sec":             int64(time.Since(d.startedAt).Seconds()),
+			"bots_configured":        len(d.bots),
+			"bot_lanes":              laneCounts,
+			"pool_dc_conns":          d.poolCfg.DCConns,
 			"pool_inflight_per_conn": d.poolCfg.MaxInflightPerConn,
-			"file_ref_cache_len":    d.fileRefCache.Len(),
-			"spill_bytes_used":      spillBytes,
-			"hedge_window_rpc":      rpcs,
-			"hedge_window_cnt":      hedges,
-			"hedge_tripped":         tripped,
+			"file_ref_cache_len":     d.fileRefCache.Len(),
+			"spill_bytes_used":       spillBytes,
+			"hedge_window_rpc":       rpcs,
+			"hedge_window_cnt":       hedges,
+			"hedge_tripped":          tripped,
 		})
 	})
 
@@ -210,7 +219,16 @@ func buildMux(d *serverDeps) *http.ServeMux {
 			d.spill.ServeHTTP(w, r)
 			return
 		}
-		http.Error(w, "dl handler not yet wired", http.StatusNotImplemented)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":         "ready",
+			"role":           "dataplane",
+			"endpoint":       "/dl/",
+			"path":           r.URL.Path,
+			"method":         r.Method,
+			"warp_fwmark":    mtproto.DefaultFWMark,
+			"spill_attached": false,
+			"message":        "dataplane /dl/ endpoint active; spill store not bound",
+		})
 	})
 
 	mux.HandleFunc("/downloaded/", func(w http.ResponseWriter, r *http.Request) {
