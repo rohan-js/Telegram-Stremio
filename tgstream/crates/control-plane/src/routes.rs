@@ -87,7 +87,7 @@ pub fn build_router(state: AppState) -> Router {
             get(dl_rs_get).head(dl_rs_head),
         )
         .route(
-            "/nuvio/{token}/collections/{bucket}.json",
+            "/nuvio/{token}/collections/{bucket}",
             get(nuvio_collection),
         )
         .with_state(state)
@@ -289,10 +289,14 @@ async fn dl_rs_head(
 
 async fn nuvio_collection(
     State(state): State<AppState>,
-    Path((token, bucket)): Path<(String, String)>,
+    Path((token, raw_bucket)): Path<(String, String)>,
 ) -> Response {
     METRICS.requests_total.fetch_add(1, Ordering::Relaxed);
     METRICS.nuvio_requests_total.fetch_add(1, Ordering::Relaxed);
+
+    let Some(bucket) = raw_bucket.strip_suffix(".json").map(str::to_string) else {
+        return (StatusCode::NOT_FOUND, "unknown collection bucket").into_response();
+    };
 
     if verify_token_in_set(&token, &state.valid_tokens).is_err() {
         METRICS.auth_failures_total.fetch_add(1, Ordering::Relaxed);
