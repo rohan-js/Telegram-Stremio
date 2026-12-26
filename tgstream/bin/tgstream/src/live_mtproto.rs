@@ -24,7 +24,7 @@ use grammers_client::Client;
 use parking_lot::{Mutex as SyncMutex, RwLock as SyncRwLock};
 use prober::{parse_mkv, parse_mkv_cues, parse_mp4_seek_index, SeekIndex, MAX_SEEK_KEYFRAMES};
 use spill_cache::{ExtentBitset, BITSET_BLOCK_SIZE};
-use tokio::sync::{mpsc, Mutex as AsyncMutex, OnceCell, RwLock as AsyncRwLock};
+use tokio::sync::{mpsc, watch, Mutex as AsyncMutex, OnceCell, RwLock as AsyncRwLock};
 
 /// Maximum chunk size per `upload.getFile` invocation (512 KiB).
 const MTPROTO_MAX_CHUNK_BYTES: u64 = 512 * 1024;
@@ -60,6 +60,15 @@ const DEFAULT_FILE_REFS_PATH: &str = "/mnt/stremio-downloads/cache/file_refs.jso
 const BROKER_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default media DC to pre-authenticate in the background after pool connect.
 const DEFAULT_DC_PREAUTH: i32 = 4;
+/// Short negative cooldown applied after a bot fails with `stream not found`,
+/// `CHANNEL_INVALID`, `MSG_ID_INVALID`, or persistent `FILE_REFERENCE_EXPIRED`.
+const BOT_NEGATIVE_COOLDOWN: Duration = Duration::from_secs(60);
+/// Delay before launching a hedged retry on a second healthy bot for slow uncached chunks.
+const HEDGE_DELAY: Duration = Duration::from_millis(500);
+/// Cap on simultaneous hedged chunk retries across the backend.
+const MAX_ACTIVE_HEDGES: usize = 4;
+
+type ChunkKey = (i64, i64, u64);
 
 static FILE_REFS_PATH: OnceLock<PathBuf> = OnceLock::new();
 
@@ -185,6 +194,111 @@ fn parse_flood_wait_secs(msg: &str) -> Option<u64> {
         return digits.parse::<u64>().ok();
     }
     None
+}
+
+/// Errors indicating this specific bot cannot access the channel/message or has a stale/missing
+/// reference and should fail over to another healthy bot in the pool.
+fn is_failover_error_msg(msg: &str) -> bool {
+    msg.contains("stream not found")
+        || msg.contains("CHANNEL_INVALID")
+        || msg.contains("CHANNEL_PRIVATE")
+        || msg.contains("MSG_ID_INVALID")
+        || msg.contains("FILE_REFERENCE_EXPIRED")
+}
+
+fn is_failover_backend_error(err: &BackendError) -> bool {
+    match err {
+        BackendError::NotFound => true,
+        BackendError::Upstream(msg) => is_failover_error_msg(msg),
+        BackendError::RangeNotSatisfiable | BackendError::Unavailable => false,
+    }
+}
+
+/// Channel-wide misses put `(bot_idx, chat_id, 0)` on cooldown so other messages in the same
+/// channel skip the failing bot immediately.
+fn is_channel_level_miss_msg(msg: &str) -> bool {
+    msg.contains("CHANNEL_INVALID") || msg.contains("CHANNEL_PRIVATE")
+}
+
+/// Guard that ensures an in-flight chunk coalescing entry is always removed from
+/// `Inner::in_flight_chunks` on completion, cancellation, or panic.
+struct InFlightGuard {
+    inner: Arc<Inner>,
+    key: ChunkKey,
+    tx: Option<watch::Sender<Option<Result<Bytes, BackendError>>>>,
+}
+
+impl InFlightGuard {
+    fn finish(mut self, result: Result<Bytes, BackendError>) {
+        self.inner.in_flight_chunks.lock().remove(&self.key);
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(result));
+        }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx.take() {
+            // Leader was cancelled or panicked before calling `finish`.
+            // Remove the entry first and drop `tx` without sending a value so waiters see
+            // `RecvError` and cleanly retry instead of inheriting the leader's cancellation.
+            self.inner.in_flight_chunks.lock().remove(&self.key);
+            drop(tx);
+        }
+    }
+}
+
+/// Guard that aborts a spawned `JoinHandle` if dropped before completion.
+/// Calling `abort()` on an already-finished handle is a no-op in Tokio.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Lock-free permit capping simultaneous hedged chunk retries.
+struct HedgePermit<'a>(&'a AtomicUsize);
+
+impl<'a> HedgePermit<'a> {
+    fn try_acquire(counter: &'a AtomicUsize) -> Option<Self> {
+        let mut current = counter.load(Ordering::Relaxed);
+        loop {
+            if current >= MAX_ACTIVE_HEDGES {
+                return None;
+            }
+            match counter.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(Self(counter)),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for HedgePermit<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+async fn wait_for_in_flight(
+    mut rx: watch::Receiver<Option<Result<Bytes, BackendError>>>,
+) -> Option<Result<Bytes, BackendError>> {
+    loop {
+        if let Some(res) = rx.borrow_and_update().clone() {
+            return Some(res);
+        }
+        if rx.changed().await.is_err() {
+            return None;
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -350,6 +464,9 @@ struct Inner {
     doc_cache: SyncRwLock<HashMap<(usize, i64, i64), Arc<CachedDocument>>>,
     file_refs_cache: Arc<SyncRwLock<FileRefsCache>>,
     authed_dcs: SyncMutex<HashMap<(usize, i32), Arc<OnceCell<()>>>>,
+    bot_cooldowns: SyncMutex<HashMap<(usize, i64, i64), Instant>>,
+    in_flight_chunks: SyncMutex<HashMap<ChunkKey, watch::Receiver<Option<Result<Bytes, BackendError>>>>>,
+    active_hedges: AtomicUsize,
     chunk_cache: SyncMutex<ChunkCache>,
     sparse_cache: SyncRwLock<HashMap<(i64, i64), Arc<SparseEntry>>>,
     sparse_locks: SyncMutex<HashMap<(i64, i64), Arc<AsyncMutex<()>>>>,
@@ -701,29 +818,209 @@ impl Inner {
         Ok(connected)
     }
 
-    async fn pick_client(&self) -> Result<(usize, Client), BackendError> {
-        let clients = self.ensure_clients().await?;
-        let pos = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % clients.len();
-        Ok(clients[pos].clone())
-    }
-
-    async fn pick_client_prefer_zero(&self) -> Result<(usize, Client), BackendError> {
-        let clients = self.ensure_clients().await?;
-        if let Some(pair) = clients.iter().find(|(idx, _)| *idx == 0) {
-            return Ok(pair.clone());
+    fn mark_bot_cooldown(&self, bot_idx: usize, chat_id: i64, msg_id: i64, channel_wide: bool) {
+        let now = Instant::now();
+        let expiry = now + BOT_NEGATIVE_COOLDOWN;
+        let mut guard = self.bot_cooldowns.lock();
+        if guard.len() > 64 {
+            guard.retain(|_, exp| *exp > now);
         }
-        Ok(clients[0].clone())
+        guard.insert((bot_idx, chat_id, msg_id), expiry);
+        if channel_wide {
+            guard.insert((bot_idx, chat_id, 0), expiry);
+        }
     }
 
-    async fn pick_alternate_client(&self, avoid_bot_idx: usize) -> Option<(usize, Client)> {
+    fn is_bot_in_cooldown(&self, bot_idx: usize, chat_id: i64, msg_id: i64) -> bool {
+        let now = Instant::now();
+        let mut guard = self.bot_cooldowns.lock();
+        let mut cooled = false;
+        if let Some(exp) = guard.get(&(bot_idx, chat_id, msg_id)) {
+            if *exp > now {
+                cooled = true;
+            } else {
+                guard.remove(&(bot_idx, chat_id, msg_id));
+            }
+        }
+        if !cooled {
+            if let Some(exp) = guard.get(&(bot_idx, chat_id, 0)) {
+                if *exp > now {
+                    cooled = true;
+                } else {
+                    guard.remove(&(bot_idx, chat_id, 0));
+                }
+            }
+        }
+        cooled
+    }
+
+    async fn candidate_clients_for(
+        &self,
+        chat_id: i64,
+        msg_id: i64,
+        preferred_bot_idx: Option<usize>,
+    ) -> Result<Vec<(usize, Client)>, BackendError> {
+        let clients = self.ensure_clients().await?;
+        let n = clients.len();
+        if n == 0 {
+            return Err(BackendError::Unavailable);
+        }
+        let start_pos = match preferred_bot_idx {
+            Some(target) => clients.iter().position(|(idx, _)| *idx == target).unwrap_or(0),
+            None => self.rr_cursor.fetch_add(1, Ordering::Relaxed) % n,
+        };
+
+        let mut healthy = Vec::with_capacity(n);
+        let mut cooled = Vec::new();
+        for offset in 0..n {
+            let pair = &clients[(start_pos + offset) % n];
+            if self.is_bot_in_cooldown(pair.0, chat_id, msg_id) {
+                cooled.push(pair.clone());
+            } else {
+                healthy.push(pair.clone());
+            }
+        }
+        if healthy.is_empty() {
+            Ok(cooled)
+        } else {
+            Ok(healthy)
+        }
+    }
+
+    async fn healthy_clients_for_striping(
+        &self,
+        chat_id: i64,
+        msg_id: i64,
+        preferred_bot_idx: usize,
+    ) -> Vec<(usize, Client)> {
+        let clients = self.clients.read().await;
+        let n = clients.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let start_pos = clients
+            .iter()
+            .position(|(idx, _)| *idx == preferred_bot_idx)
+            .unwrap_or(0);
+        let mut healthy = Vec::with_capacity(n);
+        for offset in 0..n {
+            let pair = &clients[(start_pos + offset) % n];
+            if !self.is_bot_in_cooldown(pair.0, chat_id, msg_id) {
+                healthy.push(pair.clone());
+            }
+        }
+        if healthy.is_empty() {
+            vec![clients[start_pos].clone()]
+        } else {
+            healthy
+        }
+    }
+
+    async fn pick_alternate_client_for(
+        &self,
+        avoid_bots: &[usize],
+        chat_id: i64,
+        msg_id: i64,
+    ) -> Option<(usize, Client)> {
         let clients = self.clients.read().await;
         if clients.len() < 2 {
             return None;
         }
         clients
             .iter()
-            .find(|(idx, _)| *idx != avoid_bot_idx)
+            .find(|(idx, _)| {
+                !avoid_bots.contains(idx) && !self.is_bot_in_cooldown(*idx, chat_id, msg_id)
+            })
             .cloned()
+    }
+
+    async fn next_failover_target(
+        &self,
+        tried_bots: &mut Vec<usize>,
+        stream_ref: &StreamRef,
+    ) -> Option<(usize, Client, Arc<CachedDocument>)> {
+        while let Some((alt_idx, alt_client)) = self
+            .pick_alternate_client_for(tried_bots, stream_ref.chat_id, stream_ref.msg_id)
+            .await
+        {
+            tried_bots.push(alt_idx);
+            match self.resolve_document(alt_idx, &alt_client, stream_ref).await {
+                Ok(alt_doc) => {
+                    if let Some(dc_id) =
+                        alt_doc.dc_id.map(i32::from).filter(|dc| (1..=5).contains(dc))
+                    {
+                        let _ = self.ensure_dc_auth(alt_idx, &alt_client, dc_id).await;
+                    }
+                    return Some((alt_idx, alt_client, alt_doc));
+                }
+                Err(err) => {
+                    if is_failover_backend_error(&err) {
+                        let channel_wide = match &err {
+                            BackendError::Upstream(msg) => is_channel_level_miss_msg(msg),
+                            _ => false,
+                        };
+                        self.mark_bot_cooldown(
+                            alt_idx,
+                            stream_ref.chat_id,
+                            stream_ref.msg_id,
+                            channel_wide,
+                        );
+                    }
+                    tracing::warn!(
+                        alt_bot = alt_idx,
+                        chat_id = stream_ref.chat_id,
+                        msg_id = stream_ref.msg_id,
+                        error = %err,
+                        "alternate bot resolve_document failed during failover; trying next"
+                    );
+                }
+            }
+        }
+        None
+    }
+
+    async fn resolve_document_with_failover(
+        &self,
+        stream_ref: &StreamRef,
+        preferred_bot_idx: Option<usize>,
+    ) -> Result<(usize, Client, Arc<CachedDocument>), BackendError> {
+        let candidates = self
+            .candidate_clients_for(stream_ref.chat_id, stream_ref.msg_id, preferred_bot_idx)
+            .await?;
+
+        let mut last_err: Option<BackendError> = None;
+        for (bot_idx, client) in candidates {
+            match self.resolve_document(bot_idx, &client, stream_ref).await {
+                Ok(doc) => return Ok((bot_idx, client, doc)),
+                Err(err) => {
+                    if is_failover_backend_error(&err) {
+                        let channel_wide = match &err {
+                            BackendError::Upstream(msg) => is_channel_level_miss_msg(msg),
+                            _ => false,
+                        };
+                        self.mark_bot_cooldown(
+                            bot_idx,
+                            stream_ref.chat_id,
+                            stream_ref.msg_id,
+                            channel_wide,
+                        );
+                        tracing::warn!(
+                            bot_idx,
+                            chat_id = stream_ref.chat_id,
+                            msg_id = stream_ref.msg_id,
+                            channel_wide,
+                            error = %err,
+                            "resolve_document failed on bot; failing over to next healthy bot"
+                        );
+                        last_err = Some(err);
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or(BackendError::NotFound))
     }
 
     fn channel_id_from_chat_id(chat_id: i64) -> Option<i64> {
@@ -1058,48 +1355,41 @@ impl Inner {
         }
     }
 
-    /// Fetch a single aligned 512 KiB block from RAM LRU, sparse NVMe (`pread`), or MTProto.
-    ///
-    /// Handles `FILE_REFERENCE_EXPIRED` (refresh once from broker) and `FLOOD_WAIT_X` (fail over
-    /// to another bot or brief wait and retry once).
-    async fn fetch_aligned_block(
-        self: &Arc<Self>,
-        mut bot_idx: usize,
-        mut client: Client,
+    async fn try_read_cached_block(
+        &self,
         stream_ref: &StreamRef,
-        mut doc: Arc<CachedDocument>,
+        file_size: u64,
         sparse_opt: Option<&Arc<SparseEntry>>,
         aligned_offset: u64,
-        sync_persist: bool,
-    ) -> Result<Bytes, BackendError> {
+    ) -> Option<Bytes> {
         let block_size = u64::from(BITSET_BLOCK_SIZE);
         let chunk_key = (stream_ref.chat_id, stream_ref.msg_id, aligned_offset);
 
         // 1. RAM LRU hit.
         if let Some(cached) = self.chunk_cache.lock().get(&chunk_key) {
-            return Ok(cached);
+            return Some(cached);
         }
 
         // 2. Sparse NVMe hit (`pread`, zero open/seek/close).
         if let Some(entry) = sparse_opt {
             if let Ok(block_idx) = u32::try_from(aligned_offset / block_size) {
                 if entry.bitset.is_block_cached(block_idx) {
-                    let expected = doc
-                        .file_size
+                    let expected = file_size
                         .saturating_sub(aligned_offset)
                         .min(block_size) as usize;
                     if expected > 0 {
                         let file = Arc::clone(&entry.file);
-                        let read_res = tokio::task::spawn_blocking(move || -> std::io::Result<Bytes> {
-                            let mut buf = vec![0u8; expected];
-                            read_exact_at_portable(&file, aligned_offset, &mut buf)?;
-                            Ok(Bytes::from(buf))
-                        })
-                        .await;
+                        let read_res =
+                            tokio::task::spawn_blocking(move || -> std::io::Result<Bytes> {
+                                let mut buf = vec![0u8; expected];
+                                read_exact_at_portable(&file, aligned_offset, &mut buf)?;
+                                Ok(Bytes::from(buf))
+                            })
+                            .await;
                         match read_res {
                             Ok(Ok(bytes)) => {
                                 self.chunk_cache.lock().insert(chunk_key, bytes.clone());
-                                return Ok(bytes);
+                                return Some(bytes);
                             }
                             Ok(Err(err)) => {
                                 tracing::warn!(
@@ -1125,9 +1415,19 @@ impl Inner {
             }
         }
 
-        // 3. MTProto fetch (strictly 512 KiB aligned, never crosses 1 MiB boundary).
-        let bytes_until_mib = MTPROTO_BOUNDARY_BYTES - (aligned_offset % MTPROTO_BOUNDARY_BYTES);
-        let chunk_limit = MTPROTO_MAX_CHUNK_BYTES.min(bytes_until_mib);
+        None
+    }
+
+    async fn fetch_block_with_failover(
+        self: &Arc<Self>,
+        mut bot_idx: usize,
+        mut client: Client,
+        stream_ref: &StreamRef,
+        mut doc: Arc<CachedDocument>,
+        aligned_offset: u64,
+        chunk_limit: u64,
+        initial_avoid: &[usize],
+    ) -> Result<Bytes, BackendError> {
         if let Some(dc_id) = doc.dc_id.map(i32::from).filter(|dc| (1..=5).contains(dc)) {
             if let Err(err) = self.ensure_dc_auth(bot_idx, &client, dc_id).await {
                 tracing::warn!(
@@ -1139,35 +1439,17 @@ impl Inner {
             }
         }
 
+        let mut tried_bots = Vec::with_capacity(initial_avoid.len() + 2);
+        tried_bots.extend_from_slice(initial_avoid);
+        if !tried_bots.contains(&bot_idx) {
+            tried_bots.push(bot_idx);
+        }
         let mut refreshed_once = false;
-        let mut failed_over_once = false;
+        let mut flood_waited_once = false;
 
         loop {
             match Self::invoke_get_file(&client, &doc, aligned_offset, chunk_limit).await {
-                Ok(bytes) => {
-                    self.chunk_cache.lock().insert(chunk_key, bytes.clone());
-                    if let Some(entry) = sparse_opt {
-                        if sync_persist {
-                            self.persist_block_sync(
-                                stream_ref.chat_id,
-                                stream_ref.msg_id,
-                                entry,
-                                aligned_offset,
-                                bytes.clone(),
-                            )
-                            .await;
-                        } else {
-                            self.enqueue_persist_block(
-                                stream_ref.chat_id,
-                                stream_ref.msg_id,
-                                entry,
-                                aligned_offset,
-                                bytes.clone(),
-                            );
-                        }
-                    }
-                    return Ok(bytes);
-                }
+                Ok(bytes) => return Ok(bytes),
                 Err(msg) => {
                     if !refreshed_once && msg.contains("FILE_REFERENCE_EXPIRED") {
                         refreshed_once = true;
@@ -1177,56 +1459,440 @@ impl Inner {
                             msg_id = stream_ref.msg_id,
                             "FILE_REFERENCE_EXPIRED; refreshing from broker"
                         );
-                        let fresh = self
+                        match self
                             .fetch_from_broker(
                                 bot_idx,
                                 stream_ref.chat_id,
                                 stream_ref.msg_id,
                                 true,
                             )
-                            .await?;
-                        self.doc_cache.write().insert(
-                            (bot_idx, stream_ref.chat_id, stream_ref.msg_id),
-                            Arc::clone(&fresh),
-                        );
-                        doc = fresh;
-                        continue;
-                    }
-                    if !failed_over_once {
-                        if let Some(wait_secs) = parse_flood_wait_secs(&msg) {
-                            failed_over_once = true;
-                            tracing::warn!(
-                                bot_idx,
-                                wait_secs,
-                                chat_id = stream_ref.chat_id,
-                                msg_id = stream_ref.msg_id,
-                                "FLOOD_WAIT encountered on upload.getFile; failing over"
-                            );
-                            if let Some((alt_idx, alt_client)) =
-                                self.pick_alternate_client(bot_idx).await
-                            {
-                                bot_idx = alt_idx;
-                                client = alt_client;
-                                if let Ok(alt_doc) =
-                                    self.resolve_document(bot_idx, &client, stream_ref).await
-                                {
-                                    doc = alt_doc;
-                                }
-                                if let Some(dc_id) =
-                                    doc.dc_id.map(i32::from).filter(|dc| (1..=5).contains(dc))
-                                {
-                                    let _ = self.ensure_dc_auth(bot_idx, &client, dc_id).await;
-                                }
-                            } else if wait_secs > 0 {
-                                tokio::time::sleep(Duration::from_secs(wait_secs.min(5))).await;
+                            .await
+                        {
+                            Ok(fresh) => {
+                                self.doc_cache.write().insert(
+                                    (bot_idx, stream_ref.chat_id, stream_ref.msg_id),
+                                    Arc::clone(&fresh),
+                                );
+                                doc = fresh;
+                                continue;
                             }
+                            Err(broker_err) => {
+                                self.mark_bot_cooldown(
+                                    bot_idx,
+                                    stream_ref.chat_id,
+                                    stream_ref.msg_id,
+                                    false,
+                                );
+                                tracing::warn!(
+                                    bot_idx,
+                                    chat_id = stream_ref.chat_id,
+                                    msg_id = stream_ref.msg_id,
+                                    error = %broker_err,
+                                    "broker refresh failed after FILE_REFERENCE_EXPIRED; failing over"
+                                );
+                                if let Some((alt_idx, alt_client, alt_doc)) = self
+                                    .next_failover_target(&mut tried_bots, stream_ref)
+                                    .await
+                                {
+                                    bot_idx = alt_idx;
+                                    client = alt_client;
+                                    doc = alt_doc;
+                                    refreshed_once = false;
+                                    continue;
+                                }
+                                return Err(broker_err);
+                            }
+                        }
+                    }
+
+                    if is_failover_error_msg(&msg) {
+                        let channel_wide = is_channel_level_miss_msg(&msg);
+                        self.mark_bot_cooldown(
+                            bot_idx,
+                            stream_ref.chat_id,
+                            stream_ref.msg_id,
+                            channel_wide,
+                        );
+                        tracing::warn!(
+                            bot_idx,
+                            chat_id = stream_ref.chat_id,
+                            msg_id = stream_ref.msg_id,
+                            channel_wide,
+                            error = %msg,
+                            "upload.getFile failed with failover error; trying next healthy bot"
+                        );
+                        if let Some((alt_idx, alt_client, alt_doc)) = self
+                            .next_failover_target(&mut tried_bots, stream_ref)
+                            .await
+                        {
+                            bot_idx = alt_idx;
+                            client = alt_client;
+                            doc = alt_doc;
+                            refreshed_once = false;
+                            continue;
+                        }
+                        return Err(BackendError::Upstream(format!(
+                            "upload.getFile failed: {msg}"
+                        )));
+                    }
+
+                    if let Some(wait_secs) = parse_flood_wait_secs(&msg) {
+                        tracing::warn!(
+                            bot_idx,
+                            wait_secs,
+                            chat_id = stream_ref.chat_id,
+                            msg_id = stream_ref.msg_id,
+                            "FLOOD_WAIT encountered on upload.getFile; failing over"
+                        );
+                        if let Some((alt_idx, alt_client, alt_doc)) = self
+                            .next_failover_target(&mut tried_bots, stream_ref)
+                            .await
+                        {
+                            bot_idx = alt_idx;
+                            client = alt_client;
+                            doc = alt_doc;
+                            refreshed_once = false;
+                            continue;
+                        }
+                        if !flood_waited_once && wait_secs > 0 {
+                            flood_waited_once = true;
+                            tokio::time::sleep(Duration::from_secs(wait_secs.min(5))).await;
                             continue;
                         }
                     }
+
                     return Err(BackendError::Upstream(format!(
                         "upload.getFile failed: {msg}"
                     )));
                 }
+            }
+        }
+    }
+
+    async fn fetch_aligned_block_hedged(
+        self: &Arc<Self>,
+        bot_idx: usize,
+        client: Client,
+        stream_ref: &StreamRef,
+        doc: Arc<CachedDocument>,
+        aligned_offset: u64,
+        chunk_limit: u64,
+    ) -> Result<Bytes, BackendError> {
+        let primary_inner = Arc::clone(self);
+        let primary_sref = stream_ref.clone();
+        let primary_doc = Arc::clone(&doc);
+        let primary_client = client.clone();
+
+        let mut primary = AbortOnDrop(tokio::spawn(async move {
+            primary_inner
+                .fetch_block_with_failover(
+                    bot_idx,
+                    primary_client,
+                    &primary_sref,
+                    primary_doc,
+                    aligned_offset,
+                    chunk_limit,
+                    &[],
+                )
+                .await
+        }));
+
+        // Fast hits (<< HEDGE_DELAY) return immediately with zero hedge overhead.
+        tokio::select! {
+            res = &mut primary.0 => {
+                return res.map_err(|e| BackendError::Upstream(format!("chunk fetch task panicked: {e}")))?;
+            }
+            () = tokio::time::sleep(HEDGE_DELAY) => {}
+        }
+
+        let Some(permit) = HedgePermit::try_acquire(&self.active_hedges) else {
+            return primary
+                .0
+                .await
+                .map_err(|e| BackendError::Upstream(format!("chunk fetch task panicked: {e}")))?;
+        };
+        let Some((alt_idx, alt_client)) = self
+            .pick_alternate_client_for(&[bot_idx], stream_ref.chat_id, stream_ref.msg_id)
+            .await
+        else {
+            drop(permit);
+            return primary
+                .0
+                .await
+                .map_err(|e| BackendError::Upstream(format!("chunk fetch task panicked: {e}")))?;
+        };
+
+        tracing::debug!(
+            primary_bot = bot_idx,
+            hedge_bot = alt_idx,
+            chat_id = stream_ref.chat_id,
+            msg_id = stream_ref.msg_id,
+            aligned_offset,
+            delay_ms = HEDGE_DELAY.as_millis() as u64,
+            "slow chunk fetch; firing hedged retry on alternate healthy bot"
+        );
+
+        let hedge_inner = Arc::clone(self);
+        let hedge_sref = stream_ref.clone();
+        let mut hedge = AbortOnDrop(tokio::spawn(async move {
+            let alt_doc = hedge_inner
+                .resolve_document(alt_idx, &alt_client, &hedge_sref)
+                .await?;
+            hedge_inner
+                .fetch_block_with_failover(
+                    alt_idx,
+                    alt_client,
+                    &hedge_sref,
+                    alt_doc,
+                    aligned_offset,
+                    chunk_limit,
+                    &[bot_idx],
+                )
+                .await
+        }));
+
+        let result = tokio::select! {
+            res = &mut primary.0 => {
+                match res {
+                    Ok(Ok(bytes)) => Ok(bytes),
+                    Ok(Err(primary_err)) => {
+                        tracing::debug!(
+                            primary_bot = bot_idx,
+                            hedge_bot = alt_idx,
+                            error = %primary_err,
+                            "primary chunk fetch failed after hedge started; awaiting hedge"
+                        );
+                        hedge
+                            .0
+                            .await
+                            .map_err(|e| BackendError::Upstream(format!("hedge chunk task panicked: {e}")))?
+                            .or(Err(primary_err))
+                    }
+                    Err(join_err) => {
+                        hedge
+                            .0
+                            .await
+                            .map_err(|_| BackendError::Upstream(format!("chunk fetch task panicked: {join_err}")))?
+                    }
+                }
+            }
+            res = &mut hedge.0 => {
+                match res {
+                    Ok(Ok(bytes)) => Ok(bytes),
+                    Ok(Err(hedge_err)) => {
+                        tracing::debug!(
+                            primary_bot = bot_idx,
+                            hedge_bot = alt_idx,
+                            error = %hedge_err,
+                            "hedge chunk fetch failed; awaiting primary"
+                        );
+                        primary
+                            .0
+                            .await
+                            .map_err(|e| BackendError::Upstream(format!("chunk fetch task panicked: {e}")))?
+                    }
+                    Err(_) => {
+                        primary
+                            .0
+                            .await
+                            .map_err(|e| BackendError::Upstream(format!("chunk fetch task panicked: {e}")))?
+                    }
+                }
+            }
+        };
+
+        // Dropping `primary`, `hedge`, and `permit` aborts any still-running loser and releases
+        // the hedge slot.
+        drop(permit);
+        result
+    }
+
+    /// Fetch a single aligned 512 KiB block from RAM LRU, sparse NVMe (`pread`), or MTProto.
+    ///
+    /// Coalesces concurrent uncached requests for the same `(chat_id, msg_id, aligned_offset)`
+    /// via `in_flight_chunks`, retries slow fetches with a hedged call on a second healthy bot,
+    /// handles `FILE_REFERENCE_EXPIRED` / `FLOOD_WAIT_X` / `stream not found` / `CHANNEL_INVALID`
+    /// / `MSG_ID_INVALID` failover across healthy bots.
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_aligned_block(
+        self: &Arc<Self>,
+        bot_idx: usize,
+        client: Client,
+        stream_ref: &StreamRef,
+        doc: Arc<CachedDocument>,
+        sparse_opt: Option<&Arc<SparseEntry>>,
+        aligned_offset: u64,
+        sync_persist: bool,
+    ) -> Result<Bytes, BackendError> {
+        let chunk_key = (stream_ref.chat_id, stream_ref.msg_id, aligned_offset);
+
+        loop {
+            // 1-2. Fast path: RAM LRU or sparse NVMe hit.
+            if let Some(bytes) = self
+                .try_read_cached_block(stream_ref, doc.file_size, sparse_opt, aligned_offset)
+                .await
+            {
+                return Ok(bytes);
+            }
+
+            // 3. Single-flight coalescing for concurrent uncached requests.
+            enum SingleFlight {
+                Leader(watch::Sender<Option<Result<Bytes, BackendError>>>),
+                Follower(watch::Receiver<Option<Result<Bytes, BackendError>>>),
+            }
+
+            let slot = {
+                let mut map = self.in_flight_chunks.lock();
+                if let Some(existing_rx) = map.get(&chunk_key) {
+                    SingleFlight::Follower(existing_rx.clone())
+                } else {
+                    let (tx, rx) = watch::channel(None);
+                    map.insert(chunk_key, rx);
+                    SingleFlight::Leader(tx)
+                }
+            };
+
+            match slot {
+                SingleFlight::Leader(tx) => {
+                    // Guard guarantees map cleanup on completion, cancellation, or panic.
+                    let guard = InFlightGuard {
+                        inner: Arc::clone(self),
+                        key: chunk_key,
+                        tx: Some(tx),
+                    };
+                    let bytes_until_mib =
+                        MTPROTO_BOUNDARY_BYTES - (aligned_offset % MTPROTO_BOUNDARY_BYTES);
+                    let chunk_limit = MTPROTO_MAX_CHUNK_BYTES.min(bytes_until_mib);
+                    let result = self
+                        .fetch_aligned_block_hedged(
+                            bot_idx,
+                            client,
+                            stream_ref,
+                            doc,
+                            aligned_offset,
+                            chunk_limit,
+                        )
+                        .await;
+                    if let Ok(ref bytes) = result {
+                        self.chunk_cache.lock().insert(chunk_key, bytes.clone());
+                        if let Some(entry) = sparse_opt {
+                            if sync_persist {
+                                self.persist_block_sync(
+                                    stream_ref.chat_id,
+                                    stream_ref.msg_id,
+                                    entry,
+                                    aligned_offset,
+                                    bytes.clone(),
+                                )
+                                .await;
+                            } else {
+                                self.enqueue_persist_block(
+                                    stream_ref.chat_id,
+                                    stream_ref.msg_id,
+                                    entry,
+                                    aligned_offset,
+                                    bytes.clone(),
+                                );
+                            }
+                        }
+                    }
+                    guard.finish(result.clone());
+                    return result;
+                }
+                SingleFlight::Follower(rx) => {
+                    // If leader was cancelled before producing a result, loop and retry.
+                    if let Some(result) = wait_for_in_flight(rx).await {
+                        return result;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Fetch an aligned 512 KiB block using `preferred_bot_idx` (for cross-bot striping), falling
+    /// back to `(fallback_bot_idx, fallback_client, fallback_doc)` if the striped bot cannot
+    /// resolve the document. Checks RAM LRU and sparse NVMe before calling `resolve_document`.
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_block_striped(
+        self: &Arc<Self>,
+        preferred_bot_idx: usize,
+        preferred_client: Client,
+        fallback_bot_idx: usize,
+        fallback_client: Client,
+        fallback_doc: Arc<CachedDocument>,
+        stream_ref: &StreamRef,
+        sparse_opt: Option<&Arc<SparseEntry>>,
+        aligned_offset: u64,
+        sync_persist: bool,
+    ) -> Result<Bytes, BackendError> {
+        if preferred_bot_idx == fallback_bot_idx {
+            return self
+                .fetch_aligned_block(
+                    fallback_bot_idx,
+                    fallback_client,
+                    stream_ref,
+                    fallback_doc,
+                    sparse_opt,
+                    aligned_offset,
+                    sync_persist,
+                )
+                .await;
+        }
+
+        if let Some(bytes) = self
+            .try_read_cached_block(stream_ref, fallback_doc.file_size, sparse_opt, aligned_offset)
+            .await
+        {
+            return Ok(bytes);
+        }
+
+        match self
+            .resolve_document(preferred_bot_idx, &preferred_client, stream_ref)
+            .await
+        {
+            Ok(pref_doc) => {
+                self.fetch_aligned_block(
+                    preferred_bot_idx,
+                    preferred_client,
+                    stream_ref,
+                    pref_doc,
+                    sparse_opt,
+                    aligned_offset,
+                    sync_persist,
+                )
+                .await
+            }
+            Err(err) => {
+                if is_failover_backend_error(&err) {
+                    let channel_wide = match &err {
+                        BackendError::Upstream(msg) => is_channel_level_miss_msg(msg),
+                        _ => false,
+                    };
+                    self.mark_bot_cooldown(
+                        preferred_bot_idx,
+                        stream_ref.chat_id,
+                        stream_ref.msg_id,
+                        channel_wide,
+                    );
+                }
+                tracing::debug!(
+                    preferred_bot = preferred_bot_idx,
+                    fallback_bot = fallback_bot_idx,
+                    chat_id = stream_ref.chat_id,
+                    msg_id = stream_ref.msg_id,
+                    error = %err,
+                    "striped bot could not resolve document; falling back to primary bot"
+                );
+                self.fetch_aligned_block(
+                    fallback_bot_idx,
+                    fallback_client,
+                    stream_ref,
+                    fallback_doc,
+                    sparse_opt,
+                    aligned_offset,
+                    sync_persist,
+                )
+                .await
             }
         }
     }
@@ -1349,6 +2015,11 @@ impl Inner {
             .open_or_create_sparse_entry(stream_ref.chat_id, stream_ref.msg_id, doc.file_size)
             .await;
 
+        let stripe_bots = self
+            .healthy_clients_for_striping(stream_ref.chat_id, stream_ref.msg_id, bot_idx)
+            .await;
+        let mut stripe_idx = 0usize;
+
         let mut results: Vec<Option<Bytes>> = vec![None; plans.len()];
         let mut batch_start = 0usize;
         while batch_start < plans.len() {
@@ -1356,7 +2027,14 @@ impl Inner {
             let mut set = tokio::task::JoinSet::new();
             for p in &plans[batch_start..batch_end] {
                 let inner_c = Arc::clone(self);
-                let client_c = client.clone();
+                let (chunk_bot_idx, chunk_client) = if stripe_bots.is_empty() {
+                    (bot_idx, client.clone())
+                } else {
+                    let pair = &stripe_bots[stripe_idx % stripe_bots.len()];
+                    stripe_idx = stripe_idx.wrapping_add(1);
+                    pair.clone()
+                };
+                let fallback_client = client.clone();
                 let sref_c = stream_ref.clone();
                 let doc_c = Arc::clone(&doc);
                 let sparse_c = sparse_opt.clone();
@@ -1364,11 +2042,13 @@ impl Inner {
                 let aligned = p.aligned_offset;
                 set.spawn(async move {
                     let res = inner_c
-                        .fetch_aligned_block(
+                        .fetch_block_striped(
+                            chunk_bot_idx,
+                            chunk_client,
                             bot_idx,
-                            client_c,
-                            &sref_c,
+                            fallback_client,
                             doc_c,
+                            &sref_c,
                             sparse_c.as_ref(),
                             aligned,
                             false,
@@ -1425,6 +2105,11 @@ impl Inner {
         let blocks: Vec<u64> = (first_block..=last_block).collect();
         let mut fetched: HashMap<u64, Bytes> = HashMap::with_capacity(blocks.len());
 
+        let stripe_bots = self
+            .healthy_clients_for_striping(stream_ref.chat_id, stream_ref.msg_id, bot_idx)
+            .await;
+        let mut stripe_idx = 0usize;
+
         let mut set = tokio::task::JoinSet::new();
         let mut iter = blocks.into_iter();
         loop {
@@ -1433,18 +2118,27 @@ impl Inner {
                     break;
                 };
                 let inner_c = Arc::clone(self);
-                let client_c = client.clone();
+                let (chunk_bot_idx, chunk_client) = if stripe_bots.is_empty() {
+                    (bot_idx, client.clone())
+                } else {
+                    let pair = &stripe_bots[stripe_idx % stripe_bots.len()];
+                    stripe_idx = stripe_idx.wrapping_add(1);
+                    pair.clone()
+                };
+                let fallback_client = client.clone();
                 let sref_c = stream_ref.clone();
                 let doc_c = Arc::clone(doc);
                 let entry_c = Arc::clone(entry);
                 let aligned_offset = block * block_size;
                 set.spawn(async move {
                     let data = inner_c
-                        .fetch_aligned_block(
+                        .fetch_block_striped(
+                            chunk_bot_idx,
+                            chunk_client,
                             bot_idx,
-                            client_c,
-                            &sref_c,
+                            fallback_client,
                             doc_c,
+                            &sref_c,
                             Some(&entry_c),
                             aligned_offset,
                             true,
@@ -1528,6 +2222,9 @@ impl LiveMtprotoBackend {
                 doc_cache: SyncRwLock::new(HashMap::new()),
                 file_refs_cache: Arc::new(SyncRwLock::new(FileRefsCache::default())),
                 authed_dcs: SyncMutex::new(HashMap::new()),
+                bot_cooldowns: SyncMutex::new(HashMap::new()),
+                in_flight_chunks: SyncMutex::new(HashMap::new()),
+                active_hedges: AtomicUsize::new(0),
                 chunk_cache: SyncMutex::new(ChunkCache::default()),
                 sparse_cache: SyncRwLock::new(HashMap::new()),
                 sparse_locks: SyncMutex::new(HashMap::new()),
@@ -1661,8 +2358,9 @@ impl StreamBackend for LiveMtprotoBackend {
                     Err(err) => return Err(err),
                 }
             }
-            let (bot_idx, client) = inner.pick_client().await?;
-            let doc = inner.resolve_document(bot_idx, &client, &stream_ref).await?;
+            let (_bot_idx, _client, doc) = inner
+                .resolve_document_with_failover(&stream_ref, None)
+                .await?;
             Ok(doc.to_stream_meta())
         })
     }
@@ -1687,8 +2385,9 @@ impl StreamBackend for LiveMtprotoBackend {
                     Err(err) => return Err(err),
                 }
             }
-            let (bot_idx, client) = inner.pick_client().await?;
-            let doc = inner.resolve_document(bot_idx, &client, &stream_ref).await?;
+            let (bot_idx, client, doc) = inner
+                .resolve_document_with_failover(&stream_ref, None)
+                .await?;
             inner
                 .fetch_range_mtproto(bot_idx, &client, &stream_ref, doc, range)
                 .await
@@ -1718,9 +2417,10 @@ impl StreamBackend for LiveMtprotoBackend {
                 }
             }
 
-            // Single lookup: resolve (bot_idx, client, doc) once per HTTP request.
-            let (bot_idx, client) = inner.pick_client().await?;
-            let doc = inner.resolve_document(bot_idx, &client, &stream_ref).await?;
+            // Single lookup with cross-bot failover on cold miss / invalid channel / expired ref.
+            let (bot_idx, client, doc) = inner
+                .resolve_document_with_failover(&stream_ref, None)
+                .await?;
             let meta = doc.to_stream_meta();
 
             let range = match range_spec {
@@ -1769,12 +2469,17 @@ impl StreamBackend for LiveMtprotoBackend {
             let end_block = range.end / block_size;
             let (tx, stream) = ChannelByteStream::channel(STREAM_CHANNEL_CAP);
 
+            let stripe_bots = inner
+                .healthy_clients_for_striping(stream_ref.chat_id, stream_ref.msg_id, bot_idx)
+                .await;
+
             tokio::spawn(async move {
                 let mut in_flight: VecDeque<(
                     u64,
                     tokio::task::JoinHandle<Result<Bytes, BackendError>>,
                 )> = VecDeque::with_capacity(STREAM_PREFETCH_WINDOW);
                 let mut next_block = start_block;
+                let mut stripe_idx = 0usize;
                 let mut completed_cleanly = true;
 
                 loop {
@@ -1782,17 +2487,26 @@ impl StreamBackend for LiveMtprotoBackend {
                         let block = next_block;
                         let aligned_offset = block * block_size;
                         let inner_c = Arc::clone(&inner);
-                        let client_c = client.clone();
+                        let (chunk_bot_idx, chunk_client) = if stripe_bots.is_empty() {
+                            (bot_idx, client.clone())
+                        } else {
+                            let pair = &stripe_bots[stripe_idx % stripe_bots.len()];
+                            stripe_idx = stripe_idx.wrapping_add(1);
+                            pair.clone()
+                        };
+                        let fallback_client = client.clone();
                         let sref_c = stream_ref.clone();
                         let doc_c = Arc::clone(&doc);
                         let sparse_c = sparse_opt.clone();
                         let handle = tokio::spawn(async move {
                             inner_c
-                                .fetch_aligned_block(
+                                .fetch_block_striped(
+                                    chunk_bot_idx,
+                                    chunk_client,
                                     bot_idx,
-                                    client_c,
-                                    &sref_c,
+                                    fallback_client,
                                     doc_c,
+                                    &sref_c,
                                     sparse_c.as_ref(),
                                     aligned_offset,
                                     false,
@@ -1880,8 +2594,9 @@ impl StreamBackend for LiveMtprotoBackend {
         let stream_ref = stream_ref.clone();
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
-            let (bot_idx, client) = inner.pick_client_prefer_zero().await?;
-            let doc = inner.resolve_document(bot_idx, &client, &stream_ref).await?;
+            let (bot_idx, client, doc) = inner
+                .resolve_document_with_failover(&stream_ref, Some(0))
+                .await?;
             if doc.file_size == 0 {
                 return Ok(());
             }
@@ -2056,5 +2771,106 @@ impl StreamBackend for LiveMtprotoBackend {
             }
         }
         self.inner.disk.is_range_cached_on_disk(cache_key, range)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_backend() -> LiveMtprotoBackend {
+        LiveMtprotoBackend::new(
+            std::env::temp_dir().join("tgstream_live_mtproto_unit_test"),
+            12345,
+            "test_hash".to_string(),
+            vec!["token0".to_string()],
+        )
+    }
+
+    #[test]
+    fn failover_error_classification() {
+        assert!(is_failover_error_msg("stream not found"));
+        assert!(is_failover_error_msg("rpc error 400: CHANNEL_INVALID"));
+        assert!(is_failover_error_msg("rpc error 400: MSG_ID_INVALID"));
+        assert!(is_failover_error_msg("rpc error 400: FILE_REFERENCE_EXPIRED"));
+        assert!(is_failover_error_msg("rpc error 400: CHANNEL_PRIVATE"));
+        assert!(!is_failover_error_msg("FLOOD_WAIT_3"));
+        assert!(!is_failover_error_msg("connection reset by peer"));
+
+        assert!(is_failover_backend_error(&BackendError::NotFound));
+        assert!(is_failover_backend_error(&BackendError::Upstream(
+            "channels.getMessages failed: CHANNEL_INVALID".to_string()
+        )));
+        assert!(!is_failover_backend_error(&BackendError::RangeNotSatisfiable));
+        assert!(!is_failover_backend_error(&BackendError::Unavailable));
+
+        assert!(is_channel_level_miss_msg("CHANNEL_INVALID"));
+        assert!(is_channel_level_miss_msg("CHANNEL_PRIVATE"));
+        assert!(!is_channel_level_miss_msg("MSG_ID_INVALID"));
+        assert!(!is_channel_level_miss_msg("stream not found"));
+    }
+
+    #[test]
+    fn bot_negative_cooldown_per_msg_and_channel_wide() {
+        let backend = test_backend();
+        assert!(!backend.inner.is_bot_in_cooldown(5, -1001, 558));
+
+        backend.inner.mark_bot_cooldown(5, -1001, 558, false);
+        assert!(backend.inner.is_bot_in_cooldown(5, -1001, 558));
+        assert!(!backend.inner.is_bot_in_cooldown(5, -1001, 559));
+        assert!(!backend.inner.is_bot_in_cooldown(4, -1001, 558));
+
+        backend.inner.mark_bot_cooldown(6, -1001, 558, true);
+        assert!(backend.inner.is_bot_in_cooldown(6, -1001, 558));
+        assert!(backend.inner.is_bot_in_cooldown(6, -1001, 999));
+        assert!(!backend.inner.is_bot_in_cooldown(6, -1002, 558));
+    }
+
+    #[test]
+    fn hedge_permit_caps_and_releases_on_drop() {
+        let counter = AtomicUsize::new(0);
+        let mut permits = Vec::new();
+        for _ in 0..MAX_ACTIVE_HEDGES {
+            permits.push(HedgePermit::try_acquire(&counter).expect("permit available"));
+        }
+        assert!(HedgePermit::try_acquire(&counter).is_none());
+        permits.pop();
+        assert!(HedgePermit::try_acquire(&counter).is_some());
+        drop(permits);
+        assert_eq!(counter.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn in_flight_guard_coalesces_and_cleans_up_on_drop() {
+        let backend = test_backend();
+        let key = (-1001, 558, 0);
+
+        // Normal completion delivers result to waiter and clears map entry.
+        let (tx, rx) = watch::channel(None);
+        backend.inner.in_flight_chunks.lock().insert(key, rx.clone());
+        let guard = InFlightGuard {
+            inner: Arc::clone(&backend.inner),
+            key,
+            tx: Some(tx),
+        };
+        let waiter = tokio::spawn(wait_for_in_flight(rx));
+        guard.finish(Ok(Bytes::from_static(b"hello")));
+        assert!(backend.inner.in_flight_chunks.lock().is_empty());
+        let waited = waiter.await.expect("waiter task ok");
+        assert_eq!(waited, Some(Ok(Bytes::from_static(b"hello"))));
+
+        // Drop without finish (simulating cancellation/panic) clears map entry and returns None.
+        let (tx2, rx2) = watch::channel(None);
+        backend.inner.in_flight_chunks.lock().insert(key, rx2.clone());
+        let guard2 = InFlightGuard {
+            inner: Arc::clone(&backend.inner),
+            key,
+            tx: Some(tx2),
+        };
+        let waiter2 = tokio::spawn(wait_for_in_flight(rx2));
+        drop(guard2);
+        assert!(backend.inner.in_flight_chunks.lock().is_empty());
+        let waited2 = waiter2.await.expect("waiter2 task ok");
+        assert_eq!(waited2, None);
     }
 }

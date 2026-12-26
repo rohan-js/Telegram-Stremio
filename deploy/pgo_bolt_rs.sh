@@ -6,7 +6,7 @@
 # unavailable/unreliable inside virtualized E2.1.Micro guests.
 #
 # Usage:
-#   ./deploy/pgo_bolt_rs.sh [--bin tgstream] [--out-dir dist/rs-zen1] [--workload-cmd "..."]
+#   ./deploy/pgo_bolt_rs.sh [--bin tgstream] [--features live-mtproto] [--out-dir dist/rs-zen1] [--workload-cmd "..."]
 #
 # Requirements:
 #   - cargo, rustc (with LLVM matching llvm-profdata)
@@ -17,17 +17,23 @@
 set -euo pipefail
 
 BIN_NAME="tgstream"
+FEATURES=""
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORKSPACE_DIR="${REPO_ROOT}/tgstream"
 OUT_DIR="${REPO_ROOT}/dist/rs-zen1"
 PGO_DIR="${OUT_DIR}/pgo-data"
 TARGET_TRIPLE="${TARGET_TRIPLE:-x86_64-unknown-linux-gnu}"
+ZEN1_FLAGS="-Ctarget-cpu=znver1 -Ctarget-feature=-vaes,-vpclmulqdq,-avx512f,-avx512bw,-avx512dq,-avx512vl"
 WORKLOAD_CMD=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --bin)
             BIN_NAME="$2"
+            shift 2
+            ;;
+        --features)
+            FEATURES="$2"
             shift 2
             ;;
         --out-dir)
@@ -46,6 +52,11 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+FEATURE_ARGS=()
+if [[ -n "${FEATURES}" ]]; then
+    FEATURE_ARGS=(--features "${FEATURES}")
+fi
+
 for tool in cargo rustc llvm-profdata objdump; do
     if ! command -v "${tool}" >/dev/null 2>&1; then
         echo "ERROR: required tool '${tool}' not found in PATH." >&2
@@ -61,13 +72,15 @@ fi
 rm -rf "${PGO_DIR}"
 mkdir -p "${PGO_DIR}" "${OUT_DIR}"
 
-echo "==> [Stage 1/4] Instrumented PGO build (znver1) for ${BIN_NAME}"
-RUSTFLAGS="-Ctarget-cpu=znver1 -Cprofile-generate=${PGO_DIR}" \
+echo "==> [Stage 1/4] Instrumented PGO build (znver1) for ${BIN_NAME}${FEATURES:+ [features: ${FEATURES}]}"
+RUSTFLAGS="${ZEN1_FLAGS} -Cprofile-generate=${PGO_DIR}" \
     cargo build \
         --manifest-path "${WORKSPACE_DIR}/Cargo.toml" \
         --release \
         --target "${TARGET_TRIPLE}" \
-        --bin "${BIN_NAME}"
+        -p "${BIN_NAME}" \
+        --bin "${BIN_NAME}" \
+        "${FEATURE_ARGS[@]}"
 
 STAGE1_BIN="${WORKSPACE_DIR}/target/${TARGET_TRIPLE}/release/${BIN_NAME}"
 
@@ -87,15 +100,17 @@ llvm-profdata merge \
     -o "${PROFDATA_PATH}" \
     "${PGO_DIR}"
 
-echo "==> [Stage 3/4] PGO-optimized build with relocations (znver1)"
-RUSTFLAGS="-Ctarget-cpu=znver1 -Cprofile-use=${PROFDATA_PATH} -Clink-arg=-Wl,--emit-relocs" \
+echo "==> [Stage 3/4] PGO-optimized build with relocations (znver1, release-bolt profile)"
+RUSTFLAGS="${ZEN1_FLAGS} -Cprofile-use=${PROFDATA_PATH} -Clink-arg=-Wl,--emit-relocs" \
     cargo build \
         --manifest-path "${WORKSPACE_DIR}/Cargo.toml" \
-        --release \
+        --profile release-bolt \
         --target "${TARGET_TRIPLE}" \
-        --bin "${BIN_NAME}"
+        -p "${BIN_NAME}" \
+        --bin "${BIN_NAME}" \
+        "${FEATURE_ARGS[@]}"
 
-STAGE2_BIN="${WORKSPACE_DIR}/target/${TARGET_TRIPLE}/release/${BIN_NAME}"
+STAGE2_BIN="${WORKSPACE_DIR}/target/${TARGET_TRIPLE}/release-bolt/${BIN_NAME}"
 FINAL_BIN="${OUT_DIR}/${BIN_NAME}"
 
 if command -v llvm-bolt >/dev/null 2>&1; then
