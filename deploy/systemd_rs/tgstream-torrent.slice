@@ -1,0 +1,12 @@
+[Unit]
+Description=Isolated network/resource slice for tgstream-torrent on-demand worker
+Before=slices.target
+
+[Slice]
+# Strict low-RAM cap for E2.1.Micro
+MemoryMax=128M
+CPUQuota=80%
+TasksMax=64
+
+# Block cloud IMDS, RFC1918, WireGuard tunnel subnet (10.77.0.0/30), loopback, and CGNAT
+IPAddressDeny=169.254.0.0/16 10.0.0.0/8 10.77.0.0/30 172.16.0.0/12 192.168.0.0/16 127.0.0.0/8 100.64.0.0/10 ::1/128 fe80::/10 fc00::/7

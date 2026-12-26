@@ -1,0 +1,33 @@
+[Unit]
+Description=Telegram-Stremio Rust tgstream-torrent on-demand IPC worker
+Requires=tgstream-torrent.socket
+After=tgstream-torrent.socket network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+Slice=tgstream-torrent.slice
+RuntimeDirectory=tgstream-torrent
+RuntimeDirectoryMode=0750
+Environment=RUST_LOG=info
+ExecStart=/usr/local/bin/tgstream-torrent --socket /run/tgstream-torrent/ipc.sock --idle-exit-secs 60
+Restart=no
+TimeoutStopSec=15
+
+# Defense-in-depth egress firewall (mirrors tgstream-torrent.slice)
+IPAddressDeny=169.254.0.0/16 10.0.0.0/8 10.77.0.0/30 172.16.0.0/12 192.168.0.0/16 127.0.0.0/8 100.64.0.0/10 ::1/128 fe80::/10 fc00::/7
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/run/tgstream-torrent /mnt/stremio-downloads/cache-rs
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

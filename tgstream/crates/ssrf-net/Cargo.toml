@@ -1,0 +1,12 @@
+[package]
+name = "ssrf-net"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Dial-time SSRF protection and redirect validation for tgstream"
+
+[dependencies]
+ipnet.workspace = true
+thiserror.workspace = true
+url.workspace = true

@@ -1,0 +1,15 @@
+[Unit]
+Description=Socket activation for tgstream-torrent IPC worker
+PartOf=tgstream-torrent.service
+
+[Socket]
+ListenStream=/run/tgstream-torrent/ipc.sock
+SocketUser=ubuntu
+SocketGroup=ubuntu
+SocketMode=0660
+DirectoryMode=0750
+RemoveOnStop=true
+Slice=tgstream-torrent.slice
+
+[Install]
+WantedBy=sockets.target

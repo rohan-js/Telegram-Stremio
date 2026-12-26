@@ -1,0 +1,102 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/ssrf-net",
+    "crates/spill-cache",
+    "crates/mtproto-core",
+    "crates/storage",
+    "crates/prober",
+    "crates/release-parser",
+    "crates/control-plane",
+    "crates/bot-plugins",
+    "bin/tgstream",
+    "bin/tgstream-worker",
+    "bin/tgstream-torrent",
+]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.101.0"
+license = "GPL-3.0-only"
+
+[workspace.dependencies]
+# Async runtime & low-level I/O (RFC-verified Dec 2026 targets)
+tokio = { version = "1.55.0", features = ["full"] }
+io-uring = "0.7.17"
+socket2 = "0.6.7"
+
+# HTTP / TLS / Networking
+axum = "0.8.9"
+hyper = "1"
+tower = "0.5"
+tower-http = "0.6"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls-tls"] }
+rustls = "0.23"
+ipnet = "2.10"
+url = "2.5.9"
+
+# Cryptography & hashing
+aes = "0.9.4"
+sha2 = "0.11.3"
+aes-gcm = "0.10"
+hkdf = "0.12"
+hmac = "0.12"
+blake3 = "1.5"
+subtle = "2.6"
+zeroize = "1.8"
+rand = "0.9"
+
+# Storage, compression & mmap
+rusqlite = "0.44.0"
+memmap2 = "0.9.12"
+zstd = "0.13"
+flate2 = "1.0"
+crc32fast = "1.4"
+
+# Parsing & text
+aho-corasick = "1.1.5"
+regex-automata = "0.4"
+unicode-normalization = "0.1"
+strsim = "0.11"
+encoding_rs = "0.8"
+
+# Templates & static assets
+minijinja = "2"
+rust-embed = "8"
+
+# Serialization & data structures
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.157"
+dashmap = "6.2.1"
+flume = "0.11"
+parking_lot = "0.12"
+bytes = "1"
+base64 = "0.22"
+uuid = { version = "1", features = ["v4"] }
+
+# CLI, errors & observability
+clap = { version = "4", features = ["derive", "env"] }
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+# System & allocator
+libc = "0.2"
+tikv-jemallocator = "0.7.0"
+
+# Internal workspace crates
+ssrf-net = { path = "crates/ssrf-net" }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+overflow-checks = false
+incremental = false
+
+[profile.release-bolt]
+inherits = "release"
+strip = "none"

@@ -1,0 +1,11 @@
+[package]
+name = "tgstream-release-parser"
+version = "0.1.0"
+edition = "2021"
+description = "Indic-aware 4-stage deterministic release parser and LLM waterfall config"
+
+[dependencies]
+aho-corasick = { workspace = true }
+regex-automata = { workspace = true }
+unicode-normalization = { workspace = true }
+serde = { workspace = true }

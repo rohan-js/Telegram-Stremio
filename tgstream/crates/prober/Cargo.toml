@@ -1,0 +1,7 @@
+[package]
+name = "tgstream-prober"
+version = "0.1.0"
+edition = "2021"
+description = "Zero-alloc media container prober (OSHash v2.0.0, MP4/ISOBMFF, MKV/EBML RFC 9559)"
+
+[dependencies]

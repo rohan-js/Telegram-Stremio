@@ -1,0 +1,36 @@
+[Unit]
+Description=Telegram-Stremio Rust tgstream experimental dataplane (canary /dl-rs/)
+After=network-online.target wg-quick@wg-warp.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+RuntimeDirectory=tgstream
+RuntimeDirectoryMode=0750
+EnvironmentFile=-/home/ubuntu/telegram-stremio/config.env
+Environment=TGSTREAM_FWMARK=0x5741
+Environment=TGSTREAM_CACHE_DIR=/mnt/stremio-downloads/cache-rs
+Environment=RUST_LOG=info
+ExecStart=/usr/local/bin/tgstream serve --unix-socket /run/tgstream/app.sock
+Restart=always
+RestartSec=3
+TimeoutStopSec=20
+
+# Low-RAM coexistence safety cap (Oracle E2.1.Micro)
+MemoryMax=160M
+CPUQuota=120%
+LimitMEMLOCK=67108864
+
+# Hardening (preserve CAP_NET_ADMIN for fwmark=0x5741 socket tagging)
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/run/tgstream /mnt/stremio-downloads/cache-rs
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,33 @@
+[Unit]
+Description=Telegram-Stremio Rust tgstream-worker companion daemon (Box B egress & WAL vault)
+After=network-online.target wg-quick@wg-warp.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+EnvironmentFile=/home/ubuntu/telegram-stremio/config.env
+Environment=TGSTREAM_FWMARK=0x5741
+Environment=TGSTREAM_VAULT_DIR=/home/ubuntu/stremio_backups/wal-rs
+Environment=RUST_LOG=info
+ExecStart=/usr/local/bin/tgstream-worker --listen 10.77.0.2:9077
+Restart=always
+RestartSec=3
+TimeoutStopSec=15
+
+# Low-RAM guardrail (Box B companion)
+MemoryMax=48M
+CPUQuota=60%
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/ubuntu/stremio_backups/wal-rs
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+
+[Install]
+WantedBy=multi-user.target

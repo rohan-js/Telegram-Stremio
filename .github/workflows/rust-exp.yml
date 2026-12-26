@@ -1,0 +1,66 @@
+name: Rust Experimental (tgstream)
+
+on:
+  push:
+    paths:
+      - 'tgstream/**'
+      - '.github/workflows/rust-exp.yml'
+  pull_request:
+    paths:
+      - 'tgstream/**'
+      - '.github/workflows/rust-exp.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: tgstream
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tgstream
+
+      - name: Show toolchain versions
+        run: rustc --version && cargo --version
+
+      - name: Run workspace unit tests
+        run: cargo test --workspace
+
+      - name: Build release binaries (Zen 1 safe)
+        env:
+          RUSTFLAGS: "-C target-cpu=znver1 -C target-feature=-vaes,-vpclmulqdq,-avx512f,-avx512bw,-avx512dq,-avx512vl"
+        run: cargo build --release --workspace
+
+      - name: Verify Zen 1 SIGILL guard
+        run: |
+          for bin in tgstream tgstream-worker tgstream-torrent; do
+            path="target/release/${bin}"
+            echo "Checking ${path} for forbidden instructions..."
+            if objdump -d "${path}" | grep -E 'vaes|vpclmul|vmovdqa64|zmm[0-9]'; then
+              echo "ERROR: Forbidden Zen 1 incompatible instruction found in ${path}"
+              exit 1
+            fi
+          done
+          echo "Zen 1 SIGILL guard passed."
+
+      - name: Upload release binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: tgstream-linux-x86_64
+          path: |
+            tgstream/target/release/tgstream
+            tgstream/target/release/tgstream-worker
+            tgstream/target/release/tgstream-torrent
+          if-no-files-found: error
+          retention-days: 14

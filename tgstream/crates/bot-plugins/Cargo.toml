@@ -1,0 +1,9 @@
+[package]
+name = "bot-plugins"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Plugin registry, pool assignment, and coexistence guards for tgstream bot plugins"
+
+[dependencies]
+tokio = { version = "1.42", features = ["sync", "rt", "macros"] }
