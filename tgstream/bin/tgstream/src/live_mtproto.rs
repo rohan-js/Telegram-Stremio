@@ -5,7 +5,7 @@
 //!
 //! Security: NEVER log bot tokens, `API_HASH`, or other credentials.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -66,6 +66,7 @@ pub struct LiveMtprotoBackend {
     clients: Arc<RwLock<Vec<Client>>>,
     rr_cursor: AtomicUsize,
     doc_cache: Arc<RwLock<HashMap<(i64, i64), CachedDocument>>>,
+    authed_dcs: Arc<RwLock<HashSet<i32>>>,
 }
 
 impl LiveMtprotoBackend {
@@ -99,6 +100,7 @@ impl LiveMtprotoBackend {
             clients: Arc::new(RwLock::new(Vec::new())),
             rr_cursor: AtomicUsize::new(0),
             doc_cache: Arc::new(RwLock::new(HashMap::new())),
+            authed_dcs: Arc::new(RwLock::new(HashSet::new())),
         }
     }
 
@@ -423,6 +425,37 @@ impl LiveMtprotoBackend {
         Ok(doc)
     }
 
+    async fn ensure_dc_auth(&self, client: &Client, dc_id: i32) -> Result<(), BackendError> {
+        {
+            if self.authed_dcs.read().await.contains(&dc_id) {
+                return Ok(());
+            }
+        }
+        let mut guard = self.authed_dcs.write().await;
+        if guard.contains(&dc_id) {
+            return Ok(());
+        }
+        tracing::info!(dc_id, "exporting authorization to foreign media DC");
+        let exported = client
+            .invoke(&tl::functions::auth::ExportAuthorization { dc_id })
+            .await
+            .map_err(|e| BackendError::Upstream(format!("auth.exportAuthorization(dc={dc_id}) failed: {e}")))?;
+        let tl::enums::auth::ExportedAuthorization::Authorization(exp) = exported;
+        client
+            .invoke_in_dc(
+                dc_id,
+                &tl::functions::auth::ImportAuthorization {
+                    id: exp.id,
+                    bytes: exp.bytes,
+                },
+            )
+            .await
+            .map_err(|e| BackendError::Upstream(format!("auth.importAuthorization(dc={dc_id}) failed: {e}")))?;
+        guard.insert(dc_id);
+        tracing::info!(dc_id, "foreign media DC authorized");
+        Ok(())
+    }
+
     async fn fetch_range_mtproto(
         &self,
         stream_ref: &StreamRef,
@@ -464,6 +497,12 @@ impl LiveMtprotoBackend {
                 limit: limit_i32,
             };
 
+            let dc_opt = doc.dc_id.map(i32::from).filter(|dc| (1..=5).contains(dc));
+            if let Some(dc_id) = dc_opt {
+                if let Err(err) = self.ensure_dc_auth(&client, dc_id).await {
+                    tracing::warn!(dc_id, error = %err, "ensure_dc_auth returned error; continuing");
+                }
+            }
             let invoke_chunk = |d: &CachedDocument| {
                 let c = client.clone();
                 let req = make_req(d);
