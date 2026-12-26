@@ -1,3 +1,5 @@
+import base64
+import ipaddress
 import secrets
 import mimetypes
 import time
@@ -14,9 +16,11 @@ from Backend import db
 from Backend.helper.encrypt import decode_string
 from Backend.helper.analytics import client_ip_from, record_stream_start
 from Backend.helper.insights import enrich_stream_meta, resolve_media_identity
-from Backend.helper.exceptions import InvalidHash
+from Backend.helper.exceptions import InvalidHash, FIleNotFound
+from Backend.helper.pyro import get_file_ids
 from Backend.helper.custom_dl import (
     ByteStreamer,
+    _save_persisted_file_ref,
     ACTIVE_STREAMS,
     RECENT_STREAMS,
     TAIL_CACHE,
@@ -1188,3 +1192,103 @@ async def get_stream_detail(stream_id: str):
             return JSONResponse(make_json_safe(rec))
 
     raise HTTPException(status_code=404, detail="Stream not found")
+
+
+_INTERNAL_ALLOWED_NETWORKS = (
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("10.0.0.0/8"),
+)
+
+
+def _is_internal_file_ref_allowed(request: Request) -> bool:
+    if "x-forwarded-for" in request.headers:
+        return False
+    client = request.client
+    host = (client.host if client is not None else "") or ""
+    host = host.strip()
+    if not host:
+        return False
+    if host.lower() == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_loopback or any(ip in net for net in _INTERNAL_ALLOWED_NETWORKS)
+
+
+@router.get("/internal/file-ref")
+async def get_internal_file_ref(
+    request: Request,
+    chat_id: int,
+    msg_id: int,
+    force_refresh: bool = False,
+):
+    if not _is_internal_file_ref_allowed(request):
+        raise HTTPException(status_code=403, detail="Forbidden")
+
+    c_id = int(chat_id)
+    m_id = int(msg_id)
+
+    streamer = None
+    try:
+        if 0 in multi_clients:
+            streamer = get_streamer(0)
+        elif StreamBot is not None:
+            streamer = ByteStreamer._instances.get(0) or ByteStreamer(StreamBot, 0)
+    except HTTPException:
+        raise
+    except Exception:
+        streamer = None
+
+    if streamer is None:
+        raise HTTPException(status_code=503, detail="Telegram bot client unavailable")
+
+    try:
+        if force_refresh:
+            cache = getattr(streamer, "_file_id_cache", None)
+            if cache is not None:
+                cache.pop((c_id, m_id), None)
+            file_id = await asyncio.wait_for(
+                get_file_ids(streamer.client, c_id, m_id),
+                timeout=8.0,
+            )
+            if not file_id:
+                raise FIleNotFound("Message not found")
+            if cache is not None:
+                cache[(c_id, m_id)] = file_id
+            _save_persisted_file_ref(getattr(streamer, "client_index", 0), c_id, m_id, file_id)
+        else:
+            file_id = await asyncio.wait_for(
+                streamer.get_file_properties(chat_id=c_id, message_id=m_id),
+                timeout=8.0,
+            )
+    except FIleNotFound:
+        raise HTTPException(status_code=404, detail="Message or media not found")
+    except HTTPException:
+        raise
+    except asyncio.TimeoutError:
+        raise HTTPException(status_code=502, detail="Upstream Telegram timeout")
+    except Exception as exc:
+        LOGGER.warning("Internal file-ref lookup failed for %s/%s: %s", c_id, m_id, type(exc).__name__)
+        raise HTTPException(status_code=502, detail="Upstream Telegram error")
+
+    if not file_id:
+        raise HTTPException(status_code=404, detail="Message or media not found")
+
+    ref_bytes = bytes(getattr(file_id, "file_reference", b"") or b"")
+    return JSONResponse(
+        {
+            "chat_id": c_id,
+            "msg_id": m_id,
+            "media_id": int(getattr(file_id, "media_id", 0) or 0),
+            "access_hash": int(getattr(file_id, "access_hash", 0) or 0),
+            "file_reference_b64": base64.b64encode(ref_bytes).decode("ascii"),
+            "dc_id": int(getattr(file_id, "dc_id", 0) or 0),
+            "file_size": int(getattr(file_id, "file_size", 0) or 0),
+            "mime_type": str(getattr(file_id, "mime_type", "") or ""),
+            "file_name": str(getattr(file_id, "file_name", "") or ""),
+        }
+    )

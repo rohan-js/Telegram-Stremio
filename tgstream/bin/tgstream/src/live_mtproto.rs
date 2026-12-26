@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Bytes;
 use control_plane::{
@@ -26,6 +27,10 @@ const MTPROTO_OFFSET_ALIGN: u64 = 4096;
 const MTPROTO_MAX_CHUNK_BYTES: u64 = 512 * 1024;
 /// `upload.getFile` chunks must not cross a 1 MiB boundary.
 const MTPROTO_BOUNDARY_BYTES: u64 = 1024 * 1024;
+/// Default localhost-only Python file-reference broker endpoint.
+const DEFAULT_FILE_REF_BROKER_URL: &str = "http://127.0.0.1:8000/internal/file-ref";
+/// Request timeout for loopback broker calls.
+const BROKER_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
 struct CachedDocument {
@@ -56,6 +61,8 @@ pub struct LiveMtprotoBackend {
     api_hash: String,
     bot_tokens: Vec<String>,
     session_dir: PathBuf,
+    broker_url: String,
+    http_client: reqwest::Client,
     clients: Arc<RwLock<Vec<Client>>>,
     rr_cursor: AtomicUsize,
     doc_cache: Arc<RwLock<HashMap<(i64, i64), CachedDocument>>>,
@@ -72,12 +79,23 @@ impl LiveMtprotoBackend {
         bot_tokens: Vec<String>,
     ) -> Self {
         let session_dir = cache_dir.join("sessions");
+        let broker_url = std::env::var("TGSTREAM_FILE_REF_BROKER_URL")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| DEFAULT_FILE_REF_BROKER_URL.to_string());
+        let http_client = reqwest::Client::builder()
+            .timeout(BROKER_HTTP_TIMEOUT)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             disk: DiskCacheBackend::new(cache_dir),
             api_id,
             api_hash,
             bot_tokens,
             session_dir,
+            broker_url,
+            http_client,
             clients: Arc::new(RwLock::new(Vec::new())),
             rr_cursor: AtomicUsize::new(0),
             doc_cache: Arc::new(RwLock::new(HashMap::new())),
@@ -190,22 +208,15 @@ impl LiveMtprotoBackend {
         raw.parse::<i64>().ok()
     }
 
-    fn load_from_file_refs_json(chat_id: i64, msg_id: i64) -> Option<CachedDocument> {
+    fn parse_cached_document_json(entry: &serde_json::Value) -> Option<CachedDocument> {
         use base64::Engine as _;
-
-        let path = std::env::var("TGSTREAM_FILE_REFS_PATH")
-            .unwrap_or_else(|_| "/mnt/stremio-downloads/cache/file_refs.json".to_string());
-        let raw = std::fs::read_to_string(&path).ok()?;
-        let map: serde_json::Value = serde_json::from_str(&raw).ok()?;
-        let obj = map.as_object()?;
-        let suffix = format!(":{chat_id}:{msg_id}");
-        let entry = obj
-            .get(&format!("0:{chat_id}:{msg_id}"))
-            .or_else(|| obj.iter().find(|(k, _)| k.ends_with(&suffix)).map(|(_, v)| v))?;
 
         let id = entry.get("media_id")?.as_i64()?;
         let access_hash = entry.get("access_hash")?.as_i64()?;
-        let dc_id = entry.get("dc_id").and_then(|v| v.as_u64()).and_then(|v| u8::try_from(v).ok());
+        let dc_id = entry
+            .get("dc_id")
+            .and_then(|v| v.as_u64())
+            .and_then(|v| u8::try_from(v).ok());
         let file_size = entry.get("file_size").and_then(|v| v.as_u64()).unwrap_or(0);
         let mime_type = entry
             .get("mime_type")
@@ -233,6 +244,61 @@ impl LiveMtprotoBackend {
         })
     }
 
+    fn load_from_file_refs_json(chat_id: i64, msg_id: i64) -> Option<CachedDocument> {
+        let path = std::env::var("TGSTREAM_FILE_REFS_PATH")
+            .unwrap_or_else(|_| "/mnt/stremio-downloads/cache/file_refs.json".to_string());
+        let raw = std::fs::read_to_string(&path).ok()?;
+        let map: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        let obj = map.as_object()?;
+        let suffix = format!(":{chat_id}:{msg_id}");
+        let entry = obj
+            .get(&format!("0:{chat_id}:{msg_id}"))
+            .or_else(|| obj.iter().find(|(k, _)| k.ends_with(&suffix)).map(|(_, v)| v))?;
+
+        Self::parse_cached_document_json(entry)
+    }
+
+    async fn fetch_from_broker(
+        &self,
+        chat_id: i64,
+        msg_id: i64,
+        force_refresh: bool,
+    ) -> Result<CachedDocument, BackendError> {
+        let sep = if self.broker_url.contains('?') { '&' } else { '?' };
+        let url = format!(
+            "{}{sep}chat_id={chat_id}&msg_id={msg_id}&force_refresh={force_refresh}",
+            self.broker_url
+        );
+
+        let resp = self
+            .http_client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| BackendError::Upstream(format!("file-ref broker request failed: {e}")))?;
+
+        let status = resp.status();
+        if status.as_u16() == 404 {
+            return Err(BackendError::NotFound);
+        }
+        if !status.is_success() {
+            return Err(BackendError::Upstream(format!(
+                "file-ref broker returned HTTP {status}"
+            )));
+        }
+
+        let body = resp.text().await.map_err(|e| {
+            BackendError::Upstream(format!("file-ref broker read body failed: {e}"))
+        })?;
+        let json: serde_json::Value = serde_json::from_str(&body).map_err(|e| {
+            BackendError::Upstream(format!("file-ref broker returned invalid JSON: {e}"))
+        })?;
+
+        Self::parse_cached_document_json(&json).ok_or_else(|| {
+            BackendError::Upstream("file-ref broker JSON missing required fields".to_string())
+        })
+    }
+
     async fn resolve_document(&self, stream_ref: &StreamRef) -> Result<CachedDocument, BackendError> {
         let key = (stream_ref.chat_id, stream_ref.msg_id);
         {
@@ -252,6 +318,31 @@ impl LiveMtprotoBackend {
             );
             self.doc_cache.write().await.insert(key, doc.clone());
             return Ok(doc);
+        }
+
+        match self
+            .fetch_from_broker(stream_ref.chat_id, stream_ref.msg_id, false)
+            .await
+        {
+            Ok(doc) => {
+                tracing::info!(
+                    chat_id = stream_ref.chat_id,
+                    msg_id = stream_ref.msg_id,
+                    file_size = doc.file_size,
+                    dc_id = ?doc.dc_id,
+                    "resolved document from loopback file-ref broker"
+                );
+                self.doc_cache.write().await.insert(key, doc.clone());
+                return Ok(doc);
+            }
+            Err(e) => {
+                tracing::warn!(
+                    chat_id = stream_ref.chat_id,
+                    msg_id = stream_ref.msg_id,
+                    error = %e,
+                    "loopback file-ref broker miss; falling back to channels.getMessages"
+                );
+            }
         }
 
         let channel_id = Self::channel_id_from_chat_id(stream_ref.chat_id)
@@ -322,7 +413,8 @@ impl LiveMtprotoBackend {
 
     async fn fetch_range_mtproto(
         &self,
-        doc: &CachedDocument,
+        stream_ref: &StreamRef,
+        mut doc: CachedDocument,
         range: ByteRange,
     ) -> Result<Bytes, BackendError> {
         if doc.file_size == 0 || range.start >= doc.file_size || range.end >= doc.file_size {
@@ -333,34 +425,61 @@ impl LiveMtprotoBackend {
             .map_err(|_| BackendError::RangeNotSatisfiable)?;
         let mut out = Vec::with_capacity(total_len);
         let client = self.pick_client().await?;
+        let mut file_ref_refreshed = false;
 
         let mut cursor = range.start;
         while cursor <= range.end {
             let aligned_offset = (cursor / MTPROTO_OFFSET_ALIGN) * MTPROTO_OFFSET_ALIGN;
             let bytes_until_mib = MTPROTO_BOUNDARY_BYTES - (aligned_offset % MTPROTO_BOUNDARY_BYTES);
             let chunk_limit = MTPROTO_MAX_CHUNK_BYTES.min(bytes_until_mib);
+            let offset_i64 =
+                i64::try_from(aligned_offset).map_err(|_| BackendError::RangeNotSatisfiable)?;
+            let limit_i32 =
+                i32::try_from(chunk_limit).map_err(|_| BackendError::RangeNotSatisfiable)?;
 
-            let req = tl::functions::upload::GetFile {
+            let make_req = |d: &CachedDocument| tl::functions::upload::GetFile {
                 precise: true,
                 cdn_supported: false,
                 location: tl::enums::InputFileLocation::InputDocumentFileLocation(
                     tl::types::InputDocumentFileLocation {
-                        id: doc.id,
-                        access_hash: doc.access_hash,
-                        file_reference: doc.file_reference.clone(),
+                        id: d.id,
+                        access_hash: d.access_hash,
+                        file_reference: d.file_reference.clone(),
                         thumb_size: String::new(),
                     },
                 ),
-                offset: i64::try_from(aligned_offset)
-                    .map_err(|_| BackendError::RangeNotSatisfiable)?,
-                limit: i32::try_from(chunk_limit)
-                    .map_err(|_| BackendError::RangeNotSatisfiable)?,
+                offset: offset_i64,
+                limit: limit_i32,
             };
 
-            let resp = client
-                .invoke(&req)
-                .await
-                .map_err(|e| BackendError::Upstream(format!("upload.getFile failed: {e}")))?;
+            let resp = match client.invoke(&make_req(&doc)).await {
+                Ok(r) => r,
+                Err(e) if !file_ref_refreshed && e.to_string().contains("FILE_REFERENCE_EXPIRED") => {
+                    tracing::info!(
+                        chat_id = stream_ref.chat_id,
+                        msg_id = stream_ref.msg_id,
+                        offset = aligned_offset,
+                        "FILE_REFERENCE_EXPIRED; refreshing from loopback broker and retrying chunk once"
+                    );
+                    file_ref_refreshed = true;
+                    let fresh = self
+                        .fetch_from_broker(stream_ref.chat_id, stream_ref.msg_id, true)
+                        .await?;
+                    self.doc_cache
+                        .write()
+                        .await
+                        .insert((stream_ref.chat_id, stream_ref.msg_id), fresh.clone());
+                    doc = fresh;
+                    client.invoke(&make_req(&doc)).await.map_err(|retry_err| {
+                        BackendError::Upstream(format!(
+                            "upload.getFile failed after file_reference refresh: {retry_err}"
+                        ))
+                    })?
+                }
+                Err(e) => {
+                    return Err(BackendError::Upstream(format!("upload.getFile failed: {e}")));
+                }
+            };
 
             let chunk = match resp {
                 tl::enums::upload::File::File(file) => file.bytes,
@@ -428,7 +547,7 @@ impl StreamBackend for LiveMtprotoBackend {
                 Err(err) => return Err(err),
             }
             let doc = self.resolve_document(&stream_ref).await?;
-            self.fetch_range_mtproto(&doc, range).await
+            self.fetch_range_mtproto(&stream_ref, doc, range).await
         })
     }
 

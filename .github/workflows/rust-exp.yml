@@ -76,7 +76,7 @@ jobs:
 
   live-features-check:
     if: startsWith(github.ref, 'refs/heads/feat/') || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     defaults:
       run:
         working-directory: tgstream
