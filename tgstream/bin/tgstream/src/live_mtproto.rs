@@ -15,7 +15,7 @@ use control_plane::{
     BackendError, BoxFuture, ByteRange, DiskCacheBackend, StreamBackend, StreamFileMeta, StreamRef,
 };
 use grammers_client::sender::SenderPool;
-use grammers_client::session::storages::SqliteSession;
+use grammers_client::session::storages::MemorySession;
 use grammers_client::tl;
 use grammers_client::Client;
 use tokio::sync::RwLock;
@@ -129,18 +129,7 @@ impl LiveMtprotoBackend {
 
         let mut connected = Vec::with_capacity(self.bot_tokens.len());
         for (idx, token) in self.bot_tokens.iter().enumerate() {
-            let session_path = self.session_dir.join(format!("bot_{idx}.session"));
-            let session = match SqliteSession::open(&session_path).await {
-                Ok(s) => Arc::new(s),
-                Err(e) => {
-                    tracing::warn!(
-                        bot_idx = idx,
-                        error = %e,
-                        "failed to open telegram session file"
-                    );
-                    continue;
-                }
-            };
+            let session = Arc::new(MemorySession::default());
 
             let pool = SenderPool::new(Arc::clone(&session), self.api_id);
             let runner = pool.runner;
