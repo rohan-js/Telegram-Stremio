@@ -73,3 +73,27 @@ jobs:
             tgstream/target/release/tgstream-torrent
           if-no-files-found: error
           retention-days: 14
+
+  live-features-check:
+    if: startsWith(github.ref, 'refs/heads/feat/') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: tgstream
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tgstream
+          shared-key: live-features
+
+      - name: Check tgstream --features live-mtproto
+        run: cargo check -p tgstream --features live-mtproto
+
+      - name: Check tgstream-torrent --features live-torrent
+        run: cargo check -p tgstream-torrent --features live-torrent

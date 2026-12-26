@@ -1,0 +1,394 @@
+//! Optional live Telegram MTProto streaming backend powered by `grammers-client`.
+//!
+//! Enabled via the `live-mtproto` Cargo feature. Falls back to [`DiskCacheBackend`]
+//! for cache hits so cached byte ranges still emit zero-copy Nginx `X-Accel-Redirect`.
+//!
+//! Security: NEVER log bot tokens, `API_HASH`, or other credentials.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use axum::body::Bytes;
+use control_plane::{
+    BackendError, BoxFuture, ByteRange, DiskCacheBackend, StreamBackend, StreamFileMeta, StreamRef,
+};
+use grammers_client::sender::SenderPool;
+use grammers_client::session::storages::SqliteSession;
+use grammers_client::tl;
+use grammers_client::Client;
+use tokio::sync::RwLock;
+
+/// Alignment required by Telegram `upload.getFile`.
+const MTPROTO_OFFSET_ALIGN: u64 = 4096;
+/// Maximum chunk size per `upload.getFile` invocation (512 KiB).
+const MTPROTO_MAX_CHUNK_BYTES: u64 = 512 * 1024;
+/// `upload.getFile` chunks must not cross a 1 MiB boundary.
+const MTPROTO_BOUNDARY_BYTES: u64 = 1024 * 1024;
+
+#[derive(Debug, Clone)]
+struct CachedDocument {
+    file_size: u64,
+    mime_type: String,
+    file_name: Option<String>,
+    dc_id: Option<u8>,
+    id: i64,
+    access_hash: i64,
+    file_reference: Vec<u8>,
+}
+
+impl CachedDocument {
+    fn to_stream_meta(&self) -> StreamFileMeta {
+        StreamFileMeta {
+            file_size: self.file_size,
+            mime_type: self.mime_type.clone(),
+            file_name: self.file_name.clone(),
+            dc_id: self.dc_id,
+        }
+    }
+}
+
+/// Live Telegram MTProto streaming backend with disk-cache fast path.
+pub struct LiveMtprotoBackend {
+    disk: DiskCacheBackend,
+    api_id: i32,
+    api_hash: String,
+    bot_tokens: Vec<String>,
+    session_dir: PathBuf,
+    clients: Arc<RwLock<Vec<Client>>>,
+    rr_cursor: AtomicUsize,
+    doc_cache: Arc<RwLock<HashMap<(i64, i64), CachedDocument>>>,
+}
+
+impl LiveMtprotoBackend {
+    /// Construct a new [`LiveMtprotoBackend`] without immediately connecting.
+    ///
+    /// Clients are lazily initialized on the first cache miss via `ensure_clients`.
+    pub fn new(
+        cache_dir: PathBuf,
+        api_id: i32,
+        api_hash: String,
+        bot_tokens: Vec<String>,
+    ) -> Self {
+        let session_dir = cache_dir.join("sessions");
+        Self {
+            disk: DiskCacheBackend::new(cache_dir),
+            api_id,
+            api_hash,
+            bot_tokens,
+            session_dir,
+            clients: Arc::new(RwLock::new(Vec::new())),
+            rr_cursor: AtomicUsize::new(0),
+            doc_cache: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    /// Build a [`LiveMtprotoBackend`] from environment variables (`API_ID`, `API_HASH`,
+    /// and `MULTI_TOKEN1..5,7,8`).
+    ///
+    /// Returns `None` if any required credential is missing or empty so callers can
+    /// gracefully fall back to [`DiskCacheBackend`].
+    pub fn from_env(cache_dir: PathBuf) -> Option<Self> {
+        let api_id: i32 = std::env::var("API_ID").ok()?.trim().parse().ok()?;
+        let api_hash = std::env::var("API_HASH").ok()?.trim().to_string();
+        if api_hash.is_empty() {
+            return None;
+        }
+        let bots = mtproto_core::parse_multi_tokens_from_std_env();
+        if bots.is_empty() {
+            return None;
+        }
+        let bot_tokens: Vec<String> = bots.into_iter().map(|b| b.token).collect();
+        let backend = Self::new(cache_dir, api_id, api_hash, bot_tokens);
+        tracing::info!(
+            bot_clients = backend.bot_tokens.len(),
+            session_dir = %backend.session_dir.display(),
+            "live-mtproto backend configured (lazy connect)"
+        );
+        Some(backend)
+    }
+
+    /// Lazily connect and authorize configured bot clients.
+    async fn ensure_clients(&self) -> Result<Vec<Client>, BackendError> {
+        {
+            let guard = self.clients.read().await;
+            if !guard.is_empty() {
+                return Ok(guard.clone());
+            }
+        }
+
+        let mut guard = self.clients.write().await;
+        if !guard.is_empty() {
+            return Ok(guard.clone());
+        }
+
+        tokio::fs::create_dir_all(&self.session_dir)
+            .await
+            .map_err(|e| BackendError::Upstream(format!("failed to create session dir: {e}")))?;
+
+        let mut connected = Vec::with_capacity(self.bot_tokens.len());
+        for (idx, token) in self.bot_tokens.iter().enumerate() {
+            let session_path = self.session_dir.join(format!("bot_{idx}.session"));
+            let session = match SqliteSession::open(&session_path).await {
+                Ok(s) => Arc::new(s),
+                Err(e) => {
+                    tracing::warn!(
+                        bot_idx = idx,
+                        error = %e,
+                        "failed to open telegram session file"
+                    );
+                    continue;
+                }
+            };
+
+            let pool = SenderPool::new(Arc::clone(&session), self.api_id);
+            let runner = pool.runner;
+            let client = Client::new(pool.handle);
+
+            tokio::spawn(async move {
+                let _ = runner.run().await;
+            });
+
+            let authorized = match client.is_authorized().await {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!(
+                        bot_idx = idx,
+                        error = %e,
+                        "failed to check telegram client authorization"
+                    );
+                    continue;
+                }
+            };
+
+            if !authorized {
+                if let Err(e) = client.bot_sign_in(token, &self.api_hash).await {
+                    tracing::warn!(
+                        bot_idx = idx,
+                        error = %e,
+                        "failed to sign in telegram bot client"
+                    );
+                    continue;
+                }
+            }
+
+            connected.push(client);
+        }
+
+        if connected.is_empty() {
+            return Err(BackendError::Unavailable);
+        }
+
+        tracing::info!(
+            connected_bots = connected.len(),
+            total_bots = self.bot_tokens.len(),
+            "live-mtproto client pool initialized"
+        );
+        *guard = connected.clone();
+        Ok(connected)
+    }
+
+    async fn pick_client(&self) -> Result<Client, BackendError> {
+        let clients = self.ensure_clients().await?;
+        let idx = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % clients.len();
+        Ok(clients[idx].clone())
+    }
+
+    fn channel_id_from_chat_id(chat_id: i64) -> Option<i64> {
+        let s = chat_id.to_string();
+        let raw = s.strip_prefix("-100")?;
+        raw.parse::<i64>().ok()
+    }
+
+    async fn resolve_document(&self, stream_ref: &StreamRef) -> Result<CachedDocument, BackendError> {
+        let key = (stream_ref.chat_id, stream_ref.msg_id);
+        {
+            let guard = self.doc_cache.read().await;
+            if let Some(doc) = guard.get(&key) {
+                return Ok(doc.clone());
+            }
+        }
+
+        let channel_id = Self::channel_id_from_chat_id(stream_ref.chat_id)
+            .ok_or(BackendError::NotFound)?;
+        let msg_id = i32::try_from(stream_ref.msg_id).map_err(|_| BackendError::NotFound)?;
+        let client = self.pick_client().await?;
+
+        // NOTE: Uses raw TL channels.getMessages with InputChannel { channel_id, access_hash: 0 }.
+        // If a channel has not been resolved by the session yet, Telegram may return CHANNEL_INVALID
+        // and require a peer access_hash lookup.
+        let req = tl::functions::channels::GetMessages {
+            channel: tl::enums::InputChannel::Channel(tl::types::InputChannel {
+                channel_id,
+                access_hash: 0,
+            }),
+            id: vec![tl::enums::InputMessage::Id(tl::types::InputMessageId {
+                id: msg_id,
+            })],
+        };
+
+        let result = client
+            .invoke(&req)
+            .await
+            .map_err(|e| BackendError::Upstream(format!("channels.getMessages failed: {e}")))?;
+
+        let messages = match result {
+            tl::enums::messages::Messages::ChannelMessages(m) => m.messages,
+            tl::enums::messages::Messages::Messages(m) => m.messages,
+            tl::enums::messages::Messages::Slice(m) => m.messages,
+            tl::enums::messages::Messages::NotModified(_) => return Err(BackendError::NotFound),
+        };
+
+        let doc = messages
+            .into_iter()
+            .find_map(|msg| {
+                let tl::enums::Message::Message(m) = msg else {
+                    return None;
+                };
+                if m.id != msg_id {
+                    return None;
+                }
+                let Some(tl::enums::MessageMedia::Document(media_doc)) = m.media else {
+                    return None;
+                };
+                let Some(tl::enums::Document::Document(d)) = media_doc.document else {
+                    return None;
+                };
+                let file_name = d.attributes.into_iter().find_map(|attr| match attr {
+                    tl::enums::DocumentAttribute::Filename(f) => Some(f.file_name),
+                    _ => None,
+                });
+                let file_size = u64::try_from(d.size).ok()?;
+                Some(CachedDocument {
+                    file_size,
+                    mime_type: d.mime_type,
+                    file_name,
+                    dc_id: u8::try_from(d.dc_id).ok(),
+                    id: d.id,
+                    access_hash: d.access_hash,
+                    file_reference: d.file_reference,
+                })
+            })
+            .ok_or(BackendError::NotFound)?;
+
+        self.doc_cache.write().await.insert(key, doc.clone());
+        Ok(doc)
+    }
+
+    async fn fetch_range_mtproto(
+        &self,
+        doc: &CachedDocument,
+        range: ByteRange,
+    ) -> Result<Bytes, BackendError> {
+        if doc.file_size == 0 || range.start >= doc.file_size || range.end >= doc.file_size {
+            return Err(BackendError::RangeNotSatisfiable);
+        }
+
+        let total_len = usize::try_from(range.end - range.start + 1)
+            .map_err(|_| BackendError::RangeNotSatisfiable)?;
+        let mut out = Vec::with_capacity(total_len);
+        let client = self.pick_client().await?;
+
+        let mut cursor = range.start;
+        while cursor <= range.end {
+            let aligned_offset = (cursor / MTPROTO_OFFSET_ALIGN) * MTPROTO_OFFSET_ALIGN;
+            let bytes_until_mib = MTPROTO_BOUNDARY_BYTES - (aligned_offset % MTPROTO_BOUNDARY_BYTES);
+            let chunk_limit = MTPROTO_MAX_CHUNK_BYTES.min(bytes_until_mib);
+
+            let req = tl::functions::upload::GetFile {
+                precise: true,
+                cdn_supported: false,
+                location: tl::enums::InputFileLocation::InputDocumentFileLocation(
+                    tl::types::InputDocumentFileLocation {
+                        id: doc.id,
+                        access_hash: doc.access_hash,
+                        file_reference: doc.file_reference.clone(),
+                        thumb_size: String::new(),
+                    },
+                ),
+                offset: i64::try_from(aligned_offset)
+                    .map_err(|_| BackendError::RangeNotSatisfiable)?,
+                limit: i32::try_from(chunk_limit)
+                    .map_err(|_| BackendError::RangeNotSatisfiable)?,
+            };
+
+            let resp = client
+                .invoke(&req)
+                .await
+                .map_err(|e| BackendError::Upstream(format!("upload.getFile failed: {e}")))?;
+
+            let chunk = match resp {
+                tl::enums::upload::File::File(file) => file.bytes,
+                tl::enums::upload::File::CdnRedirect(_) => {
+                    return Err(BackendError::Upstream(
+                        "telegram CDN redirect unsupported".to_string(),
+                    ));
+                }
+            };
+
+            let slice_start = usize::try_from(cursor - aligned_offset)
+                .map_err(|_| BackendError::RangeNotSatisfiable)?;
+            if chunk.len() <= slice_start {
+                return Err(BackendError::Upstream(
+                    "short read from telegram upload.getFile".to_string(),
+                ));
+            }
+            let remaining = usize::try_from(range.end - cursor + 1)
+                .map_err(|_| BackendError::RangeNotSatisfiable)?;
+            let slice_end = (slice_start + remaining).min(chunk.len());
+            out.extend_from_slice(&chunk[slice_start..slice_end]);
+            cursor += (slice_end - slice_start) as u64;
+
+            if (chunk.len() as u64) < chunk_limit && cursor <= range.end {
+                return Err(BackendError::Upstream(
+                    "unexpected EOF from telegram upload.getFile".to_string(),
+                ));
+            }
+        }
+
+        Ok(Bytes::from(out))
+    }
+}
+
+impl StreamBackend for LiveMtprotoBackend {
+    fn file_meta(
+        &self,
+        stream_ref: &StreamRef,
+    ) -> BoxFuture<'_, Result<StreamFileMeta, BackendError>> {
+        let stream_ref = stream_ref.clone();
+        Box::pin(async move {
+            match self.disk.file_meta(&stream_ref).await {
+                Ok(meta) => return Ok(meta),
+                Err(BackendError::NotFound) => {}
+                Err(err) => return Err(err),
+            }
+            let doc = self.resolve_document(&stream_ref).await?;
+            Ok(doc.to_stream_meta())
+        })
+    }
+
+    fn read_range(
+        &self,
+        stream_ref: &StreamRef,
+        range: ByteRange,
+    ) -> BoxFuture<'_, Result<Bytes, BackendError>> {
+        let stream_ref = stream_ref.clone();
+        Box::pin(async move {
+            if range.end < range.start {
+                return Err(BackendError::RangeNotSatisfiable);
+            }
+            match self.disk.read_range(&stream_ref, range).await {
+                Ok(bytes) => return Ok(bytes),
+                Err(BackendError::NotFound) => {}
+                Err(err) => return Err(err),
+            }
+            let doc = self.resolve_document(&stream_ref).await?;
+            self.fetch_range_mtproto(&doc, range).await
+        })
+    }
+
+    fn is_range_cached_on_disk(&self, cache_key: &str, range: ByteRange) -> bool {
+        self.disk.is_range_cached_on_disk(cache_key, range)
+    }
+}

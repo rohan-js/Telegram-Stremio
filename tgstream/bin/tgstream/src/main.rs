@@ -4,6 +4,9 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 
+#[cfg(feature = "live-mtproto")]
+mod live_mtproto;
+
 /// Live `wg-warp` fwmark used by the existing VPS WireGuard policy routing.
 /// MUST stay `0x5741` (never `0x200`).
 pub const WG_WARP_FWMARK: u32 = 0x5741;
@@ -286,9 +289,25 @@ async fn serve_unix(
         }
     }
     state.cache_dir = Some(cache_dir.clone());
-    state.backend = Some(std::sync::Arc::new(control_plane::DiskCacheBackend::new(
-        cache_dir.clone(),
-    )));
+    #[cfg(feature = "live-mtproto")]
+    {
+        if let Some(live) = live_mtproto::LiveMtprotoBackend::from_env(cache_dir.clone()) {
+            state.backend = Some(std::sync::Arc::new(live));
+        } else {
+            tracing::info!(
+                "live-mtproto feature enabled but API_ID/API_HASH/MULTI_TOKEN* incomplete; falling back to DiskCacheBackend"
+            );
+            state.backend = Some(std::sync::Arc::new(control_plane::DiskCacheBackend::new(
+                cache_dir.clone(),
+            )));
+        }
+    }
+    #[cfg(not(feature = "live-mtproto"))]
+    {
+        state.backend = Some(std::sync::Arc::new(control_plane::DiskCacheBackend::new(
+            cache_dir.clone(),
+        )));
+    }
 
     let bots = mtproto_core::parse_multi_tokens_from_std_env();
     let mut direct_lanes = 0usize;
