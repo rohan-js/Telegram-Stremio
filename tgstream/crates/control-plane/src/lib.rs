@@ -10,7 +10,8 @@ pub mod url_codec;
 
 pub use auth::{AuthConfig, AuthError, SignedLinkParams};
 pub use backend::{
-    BackendError, BoxFuture, ByteRange, DiskCacheBackend, StreamBackend, StreamFileMeta,
+    BackendError, BoxFuture, ByteRange, ByteStream, ChannelByteStream, DiskCacheBackend,
+    StreamBackend, StreamFileMeta, StreamOpenResult,
 };
 pub use formatter::{FormatError, PresetName, StreamContext, MAX_FUEL, MAX_LEN};
 pub use iptv::{normalize_batch, normalize_iter, NormalizedIptvChannel, RawIptvChannel};

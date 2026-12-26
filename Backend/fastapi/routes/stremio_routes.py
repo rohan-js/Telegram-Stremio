@@ -1784,12 +1784,24 @@ async def get_streams(
     # building + sorting entirely. Key includes the token because stream
     # URLs embed it and quality_filter/quality_sort are per-token config.
     # ------------------------------------------------------------------
+    _settings = SettingsManager.current()
     _sl_cache_key = (str(token), str(media_type), str(id))
-    _signed_urls = getattr(SettingsManager.current(), "signed_urls_enabled", False)
+    _signed_urls = getattr(_settings, "signed_urls_enabled", False)
     if not _signed_urls and bool(getattr(Telegram, "STREAM_LIST_CACHE_ENABLED", True)):
         try:
             cached_payload = _stream_list_cache_get(_sl_cache_key)
             if cached_payload is not None:
+                try:
+                    cached_streams = cached_payload.get("streams") or []
+                    if bool(getattr(Telegram, "STREAM_PICKER_PREBUFFER_ENABLED", True)) and cached_streams:
+                        max_candidates = max(
+                            1,
+                            int(getattr(Telegram, "STREAM_PICKER_PREBUFFER_CANDIDATES", 2) or 2),
+                        )
+                        for qid in _extract_top_dl_quality_ids(cached_streams, max_candidates):
+                            asyncio.create_task(_warm_tgstream_for_quality_id(qid))
+                except Exception as e:
+                    LOGGER.debug("Stream list cache hit warm hint error: %s", e)
                 return cached_payload
         except Exception:
             pass
@@ -1822,10 +1834,14 @@ async def get_streams(
             "season": season_num,
             "episode": episode_num,
         }
+        _stream_formatter = _settings.stream_formatter
         for quality in media_details.get("telegram", []):
             # Dead-link checker verdicts are honored here: flagged-dead files
             # must not render in the picker (an admin purge removes them later).
             if quality.get("hidden_from_stremio") or quality.get("is_dead"):
+                continue
+            source_type = quality.get("source_type") or "telegram"
+            if source_type == "telegram" and not quality.get("id"):
                 continue
             filename = quality.get("name", "")
             quality_str = quality.get("quality", "HD")
@@ -1858,16 +1874,13 @@ async def get_streams(
                 stream_hints["videoHash"] = str(video_hash).lower()
             episode_hints = stream_hints or None
 
-            stream_name, stream_title = format_stream_details(
-                filename, quality_str, size
-            )
             # AIOStreams formatter override (upstream v5.2.0): when a preset or
             # custom template is active its output replaces the built-in name,
             # and the fork's badge prefix stays default-only (the formatter
-            # renders its own annotations).
-            if SettingsManager.current().stream_formatter != "default":
+            # renders its own annotations). Skip PTN.parse when formatter != default.
+            if _stream_formatter != "default":
                 custom = format_stream(
-                    SettingsManager.current(),
+                    _settings,
                     filename,
                     size_bytes,
                     addon_name=ADDON_NAME,
@@ -1876,7 +1889,14 @@ async def get_streams(
                 )
                 if custom:
                     stream_name, stream_title = custom
+                else:
+                    stream_name, stream_title = format_stream_details(
+                        filename, quality_str, size
+                    )
             else:
+                stream_name, stream_title = format_stream_details(
+                    filename, quality_str, size
+                )
                 badges = []
                 if quality.get("recommended"):
                     badges.append("Recommended")
@@ -1889,7 +1909,6 @@ async def get_streams(
                 if badges:
                     stream_name = f"{' | '.join(badges)} | {stream_name}"
 
-            source_type = quality.get("source_type") or "telegram"
             if source_type == "local_vps":
                 local_stream = await build_local_vps_stream(token, quality, stream_name, binge_group=episode_group)
                 if local_stream:
@@ -1899,8 +1918,13 @@ async def get_streams(
 
             if source_type == "torrent":
                 info_hash = quality.get("info_hash")
-                torrent_stats = await db.get_torrent_stats(info_hash) if info_hash else None
-                download_job = await db.get_torrent_download(info_hash) if info_hash else None
+                if info_hash:
+                    torrent_stats, download_job = await asyncio.gather(
+                        db.get_torrent_stats(info_hash),
+                        db.get_torrent_download(info_hash),
+                    )
+                else:
+                    torrent_stats, download_job = None, None
                 db.queue_torrent_stats_refresh(
                     info_hash,
                     quality.get("sources") or [],
@@ -1929,9 +1953,6 @@ async def get_streams(
                 if youtube_stream:
                     youtube_stream["_recommended"] = bool(quality.get("recommended"))
                     streams.append(youtube_stream)
-                continue
-
-            if not quality.get("id"):
                 continue
 
             original_url = _maybe_sign_url(
@@ -1995,11 +2016,14 @@ async def get_streams(
         if filtered:
             streams = filtered
 
-    #----- Recommended first, then quality sort (per-token asc/desc, size as tie-breaker)
-    streams.sort(key=lambda s: 0 if s.get("_recommended") else 1)
+    #----- Recommended tie-breaker within quality sort (per-token asc/desc, size as tie-breaker)
+    _sort_sign = -1 if config.get("quality_sort") != "asc" else 1
     streams.sort(
-        key=lambda s: (get_resolution_priority(s.get("name", "")), s.get("size_bytes") or 0),
-        reverse=config.get("quality_sort") != "asc",
+        key=lambda s: (
+            _sort_sign * get_resolution_priority(s.get("name", "")),
+            _sort_sign * (s.get("size_bytes") or 0),
+            0 if s.get("_recommended") else 1,
+        )
     )
     for s in streams:
         s.pop("_recommended", None)
@@ -2013,7 +2037,7 @@ async def get_streams(
     seen: dict = {}
     # Duplicate-name suffixing stays default-only: formatter presets already
     # disambiguate rows (upstream v5.2.0).
-    if SettingsManager.current().stream_formatter == "default":
+    if _settings.stream_formatter == "default":
         for s in streams:
             if name_count[s["name"]] > 1:
                 seen[s["name"]] = seen.get(s["name"], 0) + 1
@@ -2029,21 +2053,7 @@ async def get_streams(
     if bool(getattr(Telegram, "STREAM_PICKER_PREBUFFER_ENABLED", True)) and streams:
         try:
             max_candidates = max(1, int(getattr(Telegram, "STREAM_PICKER_PREBUFFER_CANDIDATES", 2) or 2))
-            seen_quality_ids = set()
-            for s in streams[:max_candidates]:
-                top_url = str(s.get("url") or "")
-                if "/dl/" not in top_url:
-                    continue
-                parts = [p for p in top_url.split("/") if p]
-                if "dl" not in parts:
-                    continue
-                dl_idx = parts.index("dl")
-                if len(parts) <= dl_idx + 2:
-                    continue
-                quality_id = parts[dl_idx + 2]
-                if quality_id in seen_quality_ids:
-                    continue
-                seen_quality_ids.add(quality_id)
+            for quality_id in _extract_top_dl_quality_ids(streams, max_candidates):
                 asyncio.create_task(_trigger_picker_prebuffer(quality_id))
         except Exception as e:
             LOGGER.debug("Stream picker pre-buffer dispatch error: %s", e)
@@ -2089,11 +2099,53 @@ def _stream_list_cache_put(key: tuple, payload: dict) -> None:
         _STREAM_LIST_CACHE.popitem(last=False)
 
 
+def _extract_top_dl_quality_ids(streams: list, max_candidates: int = 2) -> list[str]:
+    """Return deduplicated quality IDs from the top ``max_candidates`` ``/dl/`` streams."""
+    seen_quality_ids = set()
+    quality_ids: list[str] = []
+    for s in streams[:max_candidates]:
+        top_url = str(s.get("url") or "")
+        if "/dl/" not in top_url:
+            continue
+        parts = [p for p in top_url.split("/") if p]
+        if "dl" not in parts:
+            continue
+        dl_idx = parts.index("dl")
+        if len(parts) <= dl_idx + 2:
+            continue
+        quality_id = parts[dl_idx + 2]
+        if quality_id in seen_quality_ids:
+            continue
+        seen_quality_ids.add(quality_id)
+        quality_ids.append(quality_id)
+    return quality_ids
+
+
+async def _warm_tgstream_for_quality_id(quality_id: str) -> None:
+    """Best-effort advisory warm hint to ``tgstream`` on repeat picker opens."""
+    try:
+        from Backend.helper.encrypt import decode_string
+        from Backend.helper import tgstream_client
+
+        decoded = await decode_string(quality_id)
+        if not decoded or decoded.get("parts") or decoded.get("zip"):
+            return
+        msg_id = decoded.get("msg_id")
+        raw_chat_id = decoded.get("chat_id")
+        if not msg_id or not raw_chat_id:
+            return
+        chat_id = int(raw_chat_id) if str(raw_chat_id).startswith("-") else int(f"-100{raw_chat_id}")
+        await tgstream_client.warm_hint(chat_id, int(msg_id), quality_id)
+    except Exception as e:
+        LOGGER.debug("tgstream warm hint dispatch error for %s: %s", quality_id, e)
+
+
 async def _trigger_picker_prebuffer(quality_id: str) -> None:
     """Asynchronously pre-fetch Chunk 0 of the selected stream while user is on the picker screen."""
     try:
         from Backend.helper.encrypt import decode_string
         from Backend.helper.custom_dl import prefetch_stream_head, ByteStreamer
+        from Backend.helper import tgstream_client
         from Backend.pyrofork.bot import StreamBot
 
         decoded = await decode_string(quality_id)
@@ -2106,6 +2158,7 @@ async def _trigger_picker_prebuffer(quality_id: str) -> None:
 
         chat_id = int(raw_chat_id) if str(raw_chat_id).startswith("-") else int(f"-100{raw_chat_id}")
         msg_id_int = int(msg_id)
+        asyncio.create_task(tgstream_client.warm_hint(chat_id, msg_id_int, quality_id))
         from Backend.fastapi.routes.stream_routes import get_streamer
         streamer = get_streamer(0)
         file_id = await streamer.get_file_properties(chat_id=chat_id, message_id=msg_id_int)

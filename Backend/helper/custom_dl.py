@@ -3573,6 +3573,12 @@ async def _prewarm_next_episode(chat_id: int, message_id: int) -> None:
         if next_chat == int(chat_id) and next_msg == int(message_id):
             return
 
+        try:
+            from Backend.helper import tgstream_client
+            asyncio.create_task(tgstream_client.warm_hint(next_chat, next_msg))
+        except Exception:
+            pass
+
         from Backend.fastapi.routes.stream_routes import get_streamer
         from Backend.helper import media_index
 

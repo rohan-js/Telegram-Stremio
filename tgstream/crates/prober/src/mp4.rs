@@ -10,6 +10,8 @@
 
 use std::fmt;
 
+use crate::index::{downsample_entries, KeyframeEntry, SeekIndex, CONTAINER_MP4, MAX_SEEK_KEYFRAMES};
+
 /// Maximum compatible brands stored without heap allocation.
 pub const MAX_BRANDS: usize = 8;
 /// Maximum video codec FourCCs stored without heap allocation.
@@ -474,6 +476,315 @@ fn parse_colr(payload: &[u8], meta: &mut Mp4Metadata) {
     });
 }
 
+/// Walk `moov -> trak (hdlr == "vide") -> minf -> stbl` and build a [`SeekIndex`].
+///
+/// Uses `stts`, `stsc`, `stco`/`co64`, optional `stsz` (for exact intra-chunk byte
+/// offsets when present), and optional `stss` (falling back to evenly sampled sync
+/// entries when `stss` is absent).
+pub fn parse_mp4_seek_index(data: &[u8], max_keyframes: usize) -> Option<SeekIndex> {
+    if max_keyframes == 0 {
+        return None;
+    }
+    let cap = max_keyframes.min(MAX_SEEK_KEYFRAMES);
+
+    let mut pos = 0usize;
+    while let Ok(Some((box_type, payload, next_pos))) = next_box(data, pos) {
+        if &box_type == b"moov" {
+            if let Some(idx) = parse_moov_seek_index(payload, cap) {
+                return Some(idx);
+            }
+        }
+        if next_pos <= pos {
+            break;
+        }
+        pos = next_pos;
+    }
+    None
+}
+
+fn parse_moov_seek_index(moov: &[u8], cap: usize) -> Option<SeekIndex> {
+    let mut movie_duration_ms: Option<u64> = None;
+    let mut pos = 0usize;
+    while let Ok(Some((box_type, payload, next_pos))) = next_box(moov, pos) {
+        if &box_type == b"mvhd" {
+            let mut tmp = Mp4Metadata::default();
+            parse_mvhd(payload, &mut tmp);
+            movie_duration_ms = tmp.movie_duration_ms;
+        }
+        if next_pos <= pos {
+            break;
+        }
+        pos = next_pos;
+    }
+
+    pos = 0;
+    while let Ok(Some((box_type, payload, next_pos))) = next_box(moov, pos) {
+        if &box_type == b"trak" {
+            if let Some(idx) = parse_trak_seek_index(payload, movie_duration_ms, cap) {
+                return Some(idx);
+            }
+        }
+        if next_pos <= pos {
+            break;
+        }
+        pos = next_pos;
+    }
+    None
+}
+
+fn find_child_box<'a>(parent: &'a [u8], target: &[u8; 4]) -> Option<&'a [u8]> {
+    let mut pos = 0usize;
+    while let Ok(Some((box_type, payload, next_pos))) = next_box(parent, pos) {
+        if &box_type == target {
+            return Some(payload);
+        }
+        if next_pos <= pos {
+            break;
+        }
+        pos = next_pos;
+    }
+    None
+}
+
+fn parse_mdhd_timing(payload: &[u8]) -> Option<(u32, u64)> {
+    let &version = payload.first()?;
+    if version == 1 {
+        Some((read_u32(payload, 20)?, read_u64(payload, 24)?))
+    } else {
+        Some((read_u32(payload, 12)?, read_u32(payload, 16)? as u64))
+    }
+}
+
+fn parse_trak_seek_index(
+    trak: &[u8],
+    movie_duration_ms: Option<u64>,
+    cap: usize,
+) -> Option<SeekIndex> {
+    let mdia = find_child_box(trak, b"mdia")?;
+    let hdlr = find_child_box(mdia, b"hdlr")?;
+    if hdlr.get(8..12)? != b"vide" {
+        return None;
+    }
+
+    let (timescale, track_dur) = find_child_box(mdia, b"mdhd")
+        .and_then(parse_mdhd_timing)
+        .unwrap_or((0, 0));
+    if timescale == 0 {
+        return None;
+    }
+
+    let minf = find_child_box(mdia, b"minf")?;
+    let stbl = find_child_box(minf, b"stbl")?;
+
+    let stts = parse_stts(find_child_box(stbl, b"stts")?)?;
+    let stsc = parse_stsc(find_child_box(stbl, b"stsc")?)?;
+    let chunk_offsets = if let Some(co64) = find_child_box(stbl, b"co64") {
+        parse_co64(co64)?
+    } else {
+        parse_stco(find_child_box(stbl, b"stco")?)?
+    };
+    if stts.is_empty() || stsc.is_empty() || chunk_offsets.is_empty() {
+        return None;
+    }
+
+    let stsz = find_child_box(stbl, b"stsz").and_then(parse_stsz);
+    let mut sync_samples = find_child_box(stbl, b"stss").and_then(parse_stss);
+    if let Some(ref mut ss) = sync_samples {
+        ss.sort_unstable();
+        ss.dedup();
+    }
+
+    let total_samples: u64 = stts.iter().map(|&(count, _)| count as u64).sum();
+    if total_samples == 0 {
+        return None;
+    }
+    let no_stss_stride = if sync_samples.is_none() && total_samples > (cap as u64) {
+        (total_samples / (cap as u64)).max(1)
+    } else {
+        1
+    };
+
+    let mut entries = Vec::new();
+    let mut stts_idx = 0usize;
+    let mut stts_rem = stts[0].0;
+    let mut stsc_idx = 0usize;
+    let mut ss_idx = 0usize;
+    let mut dts: u64 = 0;
+    let mut sample_idx: u64 = 0; // 0-based
+
+    for (chunk_zero_idx, &chunk_off) in chunk_offsets.iter().enumerate() {
+        let chunk_num = (chunk_zero_idx + 1) as u32;
+        while stsc_idx + 1 < stsc.len() && stsc[stsc_idx + 1].0 <= chunk_num {
+            stsc_idx += 1;
+        }
+        let samples_in_chunk = stsc[stsc_idx].1;
+        let mut cur_off = chunk_off;
+
+        for _ in 0..samples_in_chunk {
+            if stts_idx >= stts.len() {
+                break;
+            }
+            let sample_num = sample_idx + 1;
+            let is_sync = match sync_samples {
+                Some(ref ss) => {
+                    while ss_idx < ss.len() && (ss[ss_idx] as u64) < sample_num {
+                        ss_idx += 1;
+                    }
+                    ss_idx < ss.len() && (ss[ss_idx] as u64) == sample_num
+                }
+                None => {
+                    sample_idx == 0
+                        || sample_num == total_samples
+                        || sample_idx % no_stss_stride == 0
+                }
+            };
+
+            if is_sync {
+                let time_ms = ((dts as u128).saturating_mul(1000) / (timescale as u128))
+                    .min(u32::MAX as u128) as u32;
+                entries.push(KeyframeEntry {
+                    time_ms,
+                    offset: cur_off,
+                });
+            }
+
+            let delta = stts[stts_idx].1 as u64;
+            dts = dts.saturating_add(delta);
+            stts_rem = stts_rem.saturating_sub(1);
+            if stts_rem == 0 {
+                stts_idx += 1;
+                if stts_idx < stts.len() {
+                    stts_rem = stts[stts_idx].0;
+                }
+            }
+
+            if let Some(ref sizes) = stsz {
+                if let Some(sz) = sizes.sample_size(sample_idx as usize) {
+                    cur_off = cur_off.saturating_add(sz as u64);
+                }
+            }
+
+            sample_idx += 1;
+        }
+    }
+
+    if entries.is_empty() {
+        return None;
+    }
+
+    let duration_ms = if track_dur > 0 {
+        ((track_dur as u128).saturating_mul(1000) / (timescale as u128)) as u64
+    } else {
+        movie_duration_ms.unwrap_or_else(|| {
+            entries
+                .iter()
+                .map(|e| e.time_ms as u64)
+                .max()
+                .unwrap_or(0)
+        })
+    };
+
+    let mut idx = SeekIndex::new(CONTAINER_MP4, duration_ms, entries);
+    downsample_entries(&mut idx.entries, cap);
+    Some(idx)
+}
+
+fn parse_stts(payload: &[u8]) -> Option<Vec<(u32, u32)>> {
+    let count = read_u32(payload, 4)? as usize;
+    let max_avail = payload.len().saturating_sub(8) / 8;
+    let count = count.min(max_avail);
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let off = 8 + i * 8;
+        let sample_count = read_u32(payload, off)?;
+        let sample_delta = read_u32(payload, off + 4)?;
+        if sample_count > 0 {
+            out.push((sample_count, sample_delta));
+        }
+    }
+    Some(out)
+}
+
+fn parse_stsc(payload: &[u8]) -> Option<Vec<(u32, u32)>> {
+    let count = read_u32(payload, 4)? as usize;
+    let max_avail = payload.len().saturating_sub(8) / 12;
+    let count = count.min(max_avail);
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let off = 8 + i * 12;
+        let first_chunk = read_u32(payload, off)?;
+        let samples_per_chunk = read_u32(payload, off + 4)?;
+        out.push((first_chunk, samples_per_chunk));
+    }
+    Some(out)
+}
+
+fn parse_stco(payload: &[u8]) -> Option<Vec<u64>> {
+    let count = read_u32(payload, 4)? as usize;
+    let max_avail = payload.len().saturating_sub(8) / 4;
+    let count = count.min(max_avail);
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        out.push(read_u32(payload, 8 + i * 4)? as u64);
+    }
+    Some(out)
+}
+
+fn parse_co64(payload: &[u8]) -> Option<Vec<u64>> {
+    let count = read_u32(payload, 4)? as usize;
+    let max_avail = payload.len().saturating_sub(8) / 8;
+    let count = count.min(max_avail);
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        out.push(read_u64(payload, 8 + i * 8)?);
+    }
+    Some(out)
+}
+
+fn parse_stss(payload: &[u8]) -> Option<Vec<u32>> {
+    let count = read_u32(payload, 4)? as usize;
+    let max_avail = payload.len().saturating_sub(8) / 4;
+    let count = count.min(max_avail);
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        out.push(read_u32(payload, 8 + i * 4)?);
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+enum StszTable<'a> {
+    Uniform(u32),
+    Variable(&'a [u8], usize),
+}
+
+impl<'a> StszTable<'a> {
+    fn sample_size(&self, idx: usize) -> Option<u32> {
+        match *self {
+            Self::Uniform(sz) => Some(sz),
+            Self::Variable(bytes, count) => {
+                if idx >= count {
+                    return None;
+                }
+                read_u32(bytes, idx * 4)
+            }
+        }
+    }
+}
+
+fn parse_stsz(payload: &[u8]) -> Option<StszTable<'_>> {
+    let uniform_size = read_u32(payload, 4)?;
+    if uniform_size != 0 {
+        return Some(StszTable::Uniform(uniform_size));
+    }
+    let count = read_u32(payload, 8)? as usize;
+    let avail = payload.len().saturating_sub(12) / 4;
+    Some(StszTable::Variable(&payload[12..], count.min(avail)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -601,5 +912,114 @@ mod tests {
         assert!(dv.rpu_present);
         assert!(!dv.el_present);
         assert!(dv.bl_present);
+    }
+
+    #[test]
+    fn parses_synthetic_mp4_seek_index_with_stss_and_co64() {
+        // hdlr with handler_type = "vide"
+        let mut hdlr_payload = vec![0u8; 24];
+        hdlr_payload[8..12].copy_from_slice(b"vide");
+        let hdlr = box_wrap(b"hdlr", &hdlr_payload);
+
+        // mdhd: timescale = 1000, duration = 6000 ms
+        let mut mdhd_payload = vec![0u8; 24];
+        mdhd_payload[12..16].copy_from_slice(&1000u32.to_be_bytes());
+        mdhd_payload[16..20].copy_from_slice(&6000u32.to_be_bytes());
+        let mdhd = box_wrap(b"mdhd", &mdhd_payload);
+
+        // stts: 6 samples, each delta 1000 (1s)
+        let mut stts_payload = Vec::new();
+        stts_payload.extend_from_slice(&0u32.to_be_bytes());
+        stts_payload.extend_from_slice(&1u32.to_be_bytes());
+        stts_payload.extend_from_slice(&6u32.to_be_bytes());
+        stts_payload.extend_from_slice(&1000u32.to_be_bytes());
+        let stts = box_wrap(b"stts", &stts_payload);
+
+        // stsc: 2 samples per chunk starting at chunk 1
+        let mut stsc_payload = Vec::new();
+        stsc_payload.extend_from_slice(&0u32.to_be_bytes());
+        stsc_payload.extend_from_slice(&1u32.to_be_bytes());
+        stsc_payload.extend_from_slice(&1u32.to_be_bytes());
+        stsc_payload.extend_from_slice(&2u32.to_be_bytes());
+        stsc_payload.extend_from_slice(&1u32.to_be_bytes());
+        let stsc = box_wrap(b"stsc", &stsc_payload);
+
+        // stsz: uniform 500 bytes per sample
+        let mut stsz_payload = Vec::new();
+        stsz_payload.extend_from_slice(&0u32.to_be_bytes());
+        stsz_payload.extend_from_slice(&500u32.to_be_bytes());
+        stsz_payload.extend_from_slice(&6u32.to_be_bytes());
+        let stsz = box_wrap(b"stsz", &stsz_payload);
+
+        // co64: 3 chunks at 10000, 20000, 30000
+        let mut co64_payload = Vec::new();
+        co64_payload.extend_from_slice(&0u32.to_be_bytes());
+        co64_payload.extend_from_slice(&3u32.to_be_bytes());
+        co64_payload.extend_from_slice(&10_000u64.to_be_bytes());
+        co64_payload.extend_from_slice(&20_000u64.to_be_bytes());
+        co64_payload.extend_from_slice(&30_000u64.to_be_bytes());
+        let co64 = box_wrap(b"co64", &co64_payload);
+
+        // stss: sync samples 1, 4, 5 (1-based)
+        // sample 1 -> chunk 1, intra 0 => t=0, off=10000
+        // sample 4 -> chunk 2, intra 1 => t=3000, off=20500
+        // sample 5 -> chunk 3, intra 0 => t=4000, off=30000
+        let mut stss_payload = Vec::new();
+        stss_payload.extend_from_slice(&0u32.to_be_bytes());
+        stss_payload.extend_from_slice(&3u32.to_be_bytes());
+        stss_payload.extend_from_slice(&1u32.to_be_bytes());
+        stss_payload.extend_from_slice(&4u32.to_be_bytes());
+        stss_payload.extend_from_slice(&5u32.to_be_bytes());
+        let stss = box_wrap(b"stss", &stss_payload);
+
+        let mut stbl_payload = Vec::new();
+        stbl_payload.extend_from_slice(&stts);
+        stbl_payload.extend_from_slice(&stsc);
+        stbl_payload.extend_from_slice(&stsz);
+        stbl_payload.extend_from_slice(&co64);
+        stbl_payload.extend_from_slice(&stss);
+        let stbl = box_wrap(b"stbl", &stbl_payload);
+        let minf = box_wrap(b"minf", &stbl);
+        let mut mdia_payload = Vec::new();
+        mdia_payload.extend_from_slice(&mdhd);
+        mdia_payload.extend_from_slice(&hdlr);
+        mdia_payload.extend_from_slice(&minf);
+        let mdia = box_wrap(b"mdia", &mdia_payload);
+        let trak = box_wrap(b"trak", &mdia);
+        let moov = box_wrap(b"moov", &trak);
+
+        let idx = parse_mp4_seek_index(&moov, 4096).expect("valid MP4 seek index");
+        assert_eq!(idx.container, CONTAINER_MP4);
+        assert_eq!(idx.duration_ms, 6000);
+        assert_eq!(
+            idx.entries,
+            vec![
+                KeyframeEntry { time_ms: 0, offset: 10_000 },
+                KeyframeEntry { time_ms: 3000, offset: 20_500 },
+                KeyframeEntry { time_ms: 4000, offset: 30_000 },
+            ]
+        );
+        assert_eq!(idx.time_to_byte(3500), Some(20_500));
+
+        // Without stss: falls back to all samples (capped evenly).
+        let mut stbl_no_stss = Vec::new();
+        stbl_no_stss.extend_from_slice(&stts);
+        stbl_no_stss.extend_from_slice(&stsc);
+        stbl_no_stss.extend_from_slice(&stsz);
+        stbl_no_stss.extend_from_slice(&co64);
+        let moov_no_stss = box_wrap(
+            b"moov",
+            &box_wrap(
+                b"trak",
+                &box_wrap(
+                    b"mdia",
+                    &[mdhd, hdlr, box_wrap(b"minf", &box_wrap(b"stbl", &stbl_no_stss))].concat(),
+                ),
+            ),
+        );
+        let idx_no_stss = parse_mp4_seek_index(&moov_no_stss, 3).expect("fallback without stss");
+        assert_eq!(idx_no_stss.entries.len(), 3);
+        assert_eq!(idx_no_stss.entries[0].time_ms, 0);
+        assert_eq!(idx_no_stss.entries.last().unwrap().time_ms, 5000);
     }
 }

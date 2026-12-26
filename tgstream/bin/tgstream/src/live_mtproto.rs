@@ -1,46 +1,75 @@
 //! Optional live Telegram MTProto streaming backend powered by `grammers-client`.
 //!
 //! Enabled via the `live-mtproto` Cargo feature. Falls back to [`DiskCacheBackend`]
-//! for cache hits so cached byte ranges still emit zero-copy Nginx `X-Accel-Redirect`.
+//! for legacy non-sparse cache hits so cached byte ranges emit zero-copy Nginx
+//! `X-Accel-Redirect`.
 //!
 //! Security: NEVER log bot tokens, `API_HASH`, or other credentials.
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::{Seek, SeekFrom, Write};
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use axum::body::Bytes;
 use control_plane::{
-    BackendError, BoxFuture, ByteRange, DiskCacheBackend, StreamBackend, StreamFileMeta, StreamRef,
+    resolve_range, BackendError, BoxFuture, ByteRange, ChannelByteStream, DiskCacheBackend,
+    RangeSpec, StreamBackend, StreamFileMeta, StreamOpenResult, StreamRef, X_ACCEL_CACHE_PREFIX,
 };
 use grammers_client::sender::SenderPool;
 use grammers_client::session::storages::MemorySession;
 use grammers_client::tl;
 use grammers_client::Client;
+use parking_lot::{Mutex as SyncMutex, RwLock as SyncRwLock};
+use prober::{parse_mkv, parse_mkv_cues, parse_mp4_seek_index, SeekIndex, MAX_SEEK_KEYFRAMES};
 use spill_cache::{ExtentBitset, BITSET_BLOCK_SIZE};
-use tokio::sync::RwLock;
+use tokio::sync::{mpsc, Mutex as AsyncMutex, OnceCell, RwLock as AsyncRwLock};
 
-/// Alignment required by Telegram `upload.getFile`.
-const MTPROTO_OFFSET_ALIGN: u64 = 4096;
 /// Maximum chunk size per `upload.getFile` invocation (512 KiB).
 const MTPROTO_MAX_CHUNK_BYTES: u64 = 512 * 1024;
-/// Maximum concurrent `upload.getFile` calls per range fetch (8 × 512 KiB = 4 MiB).
+/// `upload.getFile` chunks must not cross a 1 MiB boundary.
+const MTPROTO_BOUNDARY_BYTES: u64 = 1024 * 1024;
+/// Maximum concurrent `upload.getFile` calls per buffered `read_range` call.
 const MTPROTO_PARALLEL_CHUNKS: usize = 8;
 /// Cap on in-memory aligned 512 KiB chunk cache (8 × 512 KiB = 4 MiB max RSS impact).
 const MAX_CACHED_CHUNKS: usize = 8;
+/// Bounded async disk writer queue depth (16 × 512 KiB = <= 8 MiB).
+const DISK_WRITER_QUEUE_CAP: usize = 16;
+/// Bounded streaming response channel depth (2 × 512 KiB = ~1 MiB queued).
+const STREAM_CHANNEL_CAP: usize = 2;
+/// Sliding window of in-flight 512 KiB block fetches per active stream.
+const STREAM_PREFETCH_WINDOW: usize = 2;
+/// Head/Tail size fetched during `warm_stream` (2 MiB each).
+const PREWARM_HEAD_BYTES: u64 = 2 * 1024 * 1024;
+const PREWARM_TAIL_BYTES: u64 = 2 * 1024 * 1024;
+/// Bidirectional post-stream pre-warm window (-4 MiB behind / +12 MiB ahead).
+const BIDIR_PREWARM_BEHIND_BYTES: u64 = 4 * 1024 * 1024;
+const BIDIR_PREWARM_AHEAD_BYTES: u64 = 12 * 1024 * 1024;
+/// Concurrency cap for background pre-warm `upload.getFile` calls.
+const BIDIR_PREWARM_CONCURRENCY: usize = 2;
 /// Default persistent NVMe sparse cache budget in GiB.
-const DEFAULT_CACHE_MAX_GB: u64 = 10;
+const DEFAULT_CACHE_MAX_GB: u64 = 20;
 /// Bytes per GiB.
 const GIB_BYTES: u64 = 1024 * 1024 * 1024;
 /// Default localhost-only Python file-reference broker endpoint.
 const DEFAULT_FILE_REF_BROKER_URL: &str = "http://127.0.0.1:8000/internal/file-ref";
+/// Default read-only `file_refs.json` path exported by Python.
+const DEFAULT_FILE_REFS_PATH: &str = "/mnt/stremio-downloads/cache/file_refs.json";
 /// Request timeout for loopback broker calls.
 const BROKER_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
-/// `upload.getFile` chunks must not cross a 1 MiB boundary.
-const MTPROTO_BOUNDARY_BYTES: u64 = 1024 * 1024;
+/// Default media DC to pre-authenticate in the background after pool connect.
+const DEFAULT_DC_PREAUTH: i32 = 4;
+
+static FILE_REFS_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+fn file_refs_path() -> &'static PathBuf {
+    FILE_REFS_PATH.get_or_init(|| {
+        let raw = std::env::var("TGSTREAM_FILE_REFS_PATH")
+            .unwrap_or_else(|_| DEFAULT_FILE_REFS_PATH.to_string());
+        PathBuf::from(raw)
+    })
+}
 
 #[derive(Debug, Clone)]
 struct CachedDocument {
@@ -62,6 +91,30 @@ impl CachedDocument {
             dc_id: self.dc_id,
         }
     }
+}
+
+/// Cached snapshot of `file_refs.json` keyed by `(mtime, len)`.
+#[derive(Default)]
+struct FileRefsCache {
+    stamp: Option<(SystemTime, u64)>,
+    entries: HashMap<String, Arc<CachedDocument>>,
+}
+
+/// Open sparse NVMe file handle paired with its mmap-backed [`ExtentBitset`].
+struct SparseEntry {
+    bitset: Arc<ExtentBitset>,
+    file: Arc<std::fs::File>,
+    file_size: u64,
+}
+
+/// Queued write job for the background async disk writer task.
+struct DiskWriteJob {
+    chat_id: i64,
+    msg_id: i64,
+    entry: Arc<SparseEntry>,
+    block_idx: u32,
+    aligned_offset: u64,
+    bytes: Bytes,
 }
 
 /// Bounded in-memory LRU cache for aligned 512 KiB MTProto chunks.
@@ -122,6 +175,18 @@ fn parse_canonical_key(key: &str) -> Option<(i64, i64)> {
     Some((chat_id, msg_id))
 }
 
+fn parse_flood_wait_secs(msg: &str) -> Option<u64> {
+    if let Some(rest) = msg.split("FLOOD_WAIT_").nth(1) {
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        return digits.parse::<u64>().ok();
+    }
+    if let Some(rest) = msg.split("FLOOD_WAIT (").nth(1) {
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        return digits.parse::<u64>().ok();
+    }
+    None
+}
+
 #[cfg(unix)]
 fn file_allocated_bytes(meta: &std::fs::Metadata) -> u64 {
     use std::os::unix::fs::MetadataExt;
@@ -133,8 +198,44 @@ fn file_allocated_bytes(meta: &std::fs::Metadata) -> u64 {
     meta.len()
 }
 
-/// Evict oldest-mtime `<chat_id>_<msg_id>` + `.tgspidx` pairs until allocated disk usage is
-/// below `max_bytes`. Returns evicted `(chat_id, msg_id)` keys so in-memory bitset handles can
+#[cfg(unix)]
+fn write_all_at_portable(file: &std::fs::File, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.write_all_at(buf, offset)
+}
+
+#[cfg(not(unix))]
+fn write_all_at_portable(file: &std::fs::File, offset: u64, buf: &[u8]) -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    let mut cloned = file.try_clone()?;
+    cloned.seek(SeekFrom::Start(offset))?;
+    cloned.write_all(buf)
+}
+
+#[cfg(unix)]
+fn read_exact_at_portable(
+    file: &std::fs::File,
+    offset: u64,
+    buf: &mut [u8],
+) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buf, offset)
+}
+
+#[cfg(not(unix))]
+fn read_exact_at_portable(
+    file: &std::fs::File,
+    offset: u64,
+    buf: &mut [u8],
+) -> std::io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut cloned = file.try_clone()?;
+    cloned.seek(SeekFrom::Start(offset))?;
+    cloned.read_exact(buf)
+}
+
+/// Evict oldest-mtime `<chat_id>_<msg_id>` + `.tgspidx` + `.tgseek` triples until allocated disk
+/// usage is below `max_bytes`. Returns evicted `(chat_id, msg_id)` keys so in-memory caches can
 /// be dropped.
 fn evict_cache_if_needed(
     cache_dir: &Path,
@@ -146,7 +247,7 @@ fn evict_cache_if_needed(
     };
 
     let mut total_bytes: u64 = 0;
-    let mut candidates: Vec<((i64, i64), PathBuf, PathBuf, u64, SystemTime)> = Vec::new();
+    let mut candidates: Vec<((i64, i64), PathBuf, PathBuf, PathBuf, u64, SystemTime)> = Vec::new();
 
     for entry in entries.flatten() {
         let Ok(file_type) = entry.file_type() else {
@@ -171,11 +272,22 @@ fn evict_cache_if_needed(
             }
             let data_path = entry.path();
             let idx_path = cache_dir.join(format!("{name_str}.tgspidx"));
+            let seek_path = cache_dir.join(format!("{name_str}.tgseek"));
             let idx_alloc = std::fs::metadata(&idx_path)
                 .map(|m| file_allocated_bytes(&m))
                 .unwrap_or(0);
+            let seek_alloc = std::fs::metadata(&seek_path)
+                .map(|m| file_allocated_bytes(&m))
+                .unwrap_or(0);
             let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            candidates.push((key, data_path, idx_path, alloc.saturating_add(idx_alloc), mtime));
+            candidates.push((
+                key,
+                data_path,
+                idx_path,
+                seek_path,
+                alloc.saturating_add(idx_alloc).saturating_add(seek_alloc),
+                mtime,
+            ));
         }
     }
 
@@ -183,21 +295,22 @@ fn evict_cache_if_needed(
         return Vec::new();
     }
 
-    candidates.sort_by_key(|(_, _, _, _, mtime)| *mtime);
+    candidates.sort_by_key(|(_, _, _, _, _, mtime)| *mtime);
 
     let mut evicted = Vec::new();
-    for (key, data_path, idx_path, pair_bytes, _) in candidates {
+    for (key, data_path, idx_path, seek_path, entry_bytes, _) in candidates {
         if total_bytes < max_bytes {
             break;
         }
         let _ = std::fs::remove_file(&data_path);
         let _ = std::fs::remove_file(&idx_path);
-        total_bytes = total_bytes.saturating_sub(pair_bytes);
+        let _ = std::fs::remove_file(&seek_path);
+        total_bytes = total_bytes.saturating_sub(entry_bytes);
         evicted.push(key);
         tracing::info!(
             chat_id = key.0,
             msg_id = key.1,
-            freed_bytes = pair_bytes,
+            freed_bytes = entry_bytes,
             remaining_bytes = total_bytes,
             max_bytes,
             "evicted oldest sparse cache entry to stay within TGSTREAM_CACHE_MAX_GB"
@@ -207,8 +320,22 @@ fn evict_cache_if_needed(
     evicted
 }
 
-/// Live Telegram MTProto streaming backend with persistent sparse NVMe write-through cache.
-pub struct LiveMtprotoBackend {
+fn block_is_persistable(file_size: u64, aligned_offset: u64, chunk_len: u64) -> Option<u32> {
+    let block_size = u64::from(BITSET_BLOCK_SIZE);
+    if file_size == 0 || aligned_offset % block_size != 0 {
+        return None;
+    }
+    let is_full_block = chunk_len == block_size;
+    let is_final_partial = chunk_len > 0
+        && chunk_len < block_size
+        && aligned_offset.saturating_add(chunk_len) == file_size;
+    if !is_full_block && !is_final_partial {
+        return None;
+    }
+    u32::try_from(aligned_offset / block_size).ok()
+}
+
+struct Inner {
     disk: DiskCacheBackend,
     cache_dir: PathBuf,
     cache_max_bytes: u64,
@@ -218,93 +345,19 @@ pub struct LiveMtprotoBackend {
     session_dir: PathBuf,
     broker_url: String,
     http_client: reqwest::Client,
-    clients: Arc<RwLock<Vec<(usize, Client)>>>,
+    clients: AsyncRwLock<Vec<(usize, Client)>>,
     rr_cursor: AtomicUsize,
-    doc_cache: Arc<RwLock<HashMap<(usize, i64, i64), CachedDocument>>>,
-    authed_dcs: Arc<RwLock<HashSet<(usize, i32)>>>,
-    chunk_cache: Arc<RwLock<ChunkCache>>,
-    bitsets: Arc<RwLock<HashMap<(i64, i64), Arc<ExtentBitset>>>>,
+    doc_cache: SyncRwLock<HashMap<(usize, i64, i64), Arc<CachedDocument>>>,
+    file_refs_cache: Arc<SyncRwLock<FileRefsCache>>,
+    authed_dcs: SyncMutex<HashMap<(usize, i32), Arc<OnceCell<()>>>>,
+    chunk_cache: SyncMutex<ChunkCache>,
+    sparse_cache: SyncRwLock<HashMap<(i64, i64), Arc<SparseEntry>>>,
+    sparse_locks: SyncMutex<HashMap<(i64, i64), Arc<AsyncMutex<()>>>>,
+    seek_cache: SyncRwLock<HashMap<(i64, i64), Arc<SeekIndex>>>,
+    disk_writer: SyncMutex<Option<mpsc::Sender<DiskWriteJob>>>,
 }
 
-impl LiveMtprotoBackend {
-    /// Construct a new [`LiveMtprotoBackend`] without immediately connecting.
-    ///
-    /// Call [`LiveMtprotoBackend::warm_pool`] in the background after binding the socket to
-    /// pre-connect all bots in parallel.
-    pub fn new(
-        cache_dir: PathBuf,
-        api_id: i32,
-        api_hash: String,
-        bot_tokens: Vec<String>,
-    ) -> Self {
-        let session_dir = cache_dir.join("sessions");
-        let cache_max_bytes = cache_max_bytes_from_env();
-        let broker_url = std::env::var("TGSTREAM_FILE_REF_BROKER_URL")
-            .ok()
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| DEFAULT_FILE_REF_BROKER_URL.to_string());
-        let http_client = reqwest::Client::builder()
-            .timeout(BROKER_HTTP_TIMEOUT)
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        Self {
-            disk: DiskCacheBackend::new(cache_dir.clone()),
-            cache_dir,
-            cache_max_bytes,
-            api_id,
-            api_hash,
-            bot_tokens,
-            session_dir,
-            broker_url,
-            http_client,
-            clients: Arc::new(RwLock::new(Vec::new())),
-            rr_cursor: AtomicUsize::new(0),
-            doc_cache: Arc::new(RwLock::new(HashMap::new())),
-            authed_dcs: Arc::new(RwLock::new(HashSet::new())),
-            chunk_cache: Arc::new(RwLock::new(ChunkCache::default())),
-            bitsets: Arc::new(RwLock::new(HashMap::new())),
-        }
-    }
-
-    /// Build a [`LiveMtprotoBackend`] from environment variables (`API_ID`, `API_HASH`,
-    /// `BOT_TOKEN`, and `MULTI_TOKEN1..5,7,8`).
-    ///
-    /// Returns `None` if any required credential is missing or empty so callers can
-    /// gracefully fall back to [`DiskCacheBackend`].
-    pub fn from_env(cache_dir: PathBuf) -> Option<Self> {
-        let api_id: i32 = std::env::var("API_ID").ok()?.trim().parse().ok()?;
-        let api_hash = std::env::var("API_HASH").ok()?.trim().to_string();
-        if api_hash.is_empty() {
-            return None;
-        }
-        let mut bot_tokens: Vec<String> = Vec::new();
-        if let Ok(primary) = std::env::var("BOT_TOKEN") {
-            let trimmed = primary.trim();
-            if !trimmed.is_empty() {
-                bot_tokens.push(trimmed.to_string());
-            }
-        }
-        let bots = mtproto_core::parse_multi_tokens_from_std_env();
-        for b in bots {
-            if !bot_tokens.iter().any(|t| t == &b.token) {
-                bot_tokens.push(b.token);
-            }
-        }
-        if bot_tokens.is_empty() {
-            return None;
-        }
-        let backend = Self::new(cache_dir, api_id, api_hash, bot_tokens);
-        tracing::info!(
-            bot_clients = backend.bot_tokens.len(),
-            session_dir = %backend.session_dir.display(),
-            cache_max_bytes = backend.cache_max_bytes,
-            ram_chunk_cap = MAX_CACHED_CHUNKS,
-            "live-mtproto backend configured"
-        );
-        Some(backend)
-    }
-
+impl Inner {
     fn data_path(&self, chat_id: i64, msg_id: i64) -> PathBuf {
         self.cache_dir.join(format!("{chat_id}_{msg_id}"))
     }
@@ -313,132 +366,116 @@ impl LiveMtprotoBackend {
         self.cache_dir.join(format!("{chat_id}_{msg_id}.tgspidx"))
     }
 
-    /// Open or create the canonical sparse NVMe file and its `.tgspidx` [`ExtentBitset`].
-    /// Evicts oldest-mtime cache pairs if creating a new file would exceed `TGSTREAM_CACHE_MAX_GB`.
-    async fn open_or_create_bitset(
-        &self,
-        chat_id: i64,
-        msg_id: i64,
-        file_size: u64,
-    ) -> Option<Arc<ExtentBitset>> {
-        if file_size == 0 {
-            return None;
-        }
-        let key = (chat_id, msg_id);
-        {
-            let guard = self.bitsets.read().await;
-            if let Some(bs) = guard.get(&key) {
-                if bs.header().file_size == file_size {
-                    return Some(Arc::clone(bs));
-                }
-            }
-        }
-
-        let cache_dir = self.cache_dir.clone();
-        let data_path = self.data_path(chat_id, msg_id);
-        let idx_path = self.idx_path(chat_id, msg_id);
-        let max_bytes = self.cache_max_bytes;
-
-        let result = tokio::task::spawn_blocking(move || -> Result<(ExtentBitset, Vec<(i64, i64)>), String> {
-            std::fs::create_dir_all(&cache_dir)
-                .map_err(|e| format!("failed to create cache dir: {e}"))?;
-
-            let mut evicted = Vec::new();
-            let data_needs_create = match std::fs::metadata(&data_path) {
-                Ok(m) => !m.is_file() || m.len() != file_size,
-                Err(_) => true,
-            };
-
-            if data_needs_create {
-                evicted = evict_cache_if_needed(&cache_dir, max_bytes, (chat_id, msg_id));
-                let file = std::fs::OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(&data_path)
-                    .map_err(|e| format!("failed to open sparse data file: {e}"))?;
-                file.set_len(file_size)
-                    .map_err(|e| format!("failed to set sparse data file length: {e}"))?;
-                // Reset stale bitset index if the backing file was recreated or resized.
-                let _ = std::fs::remove_file(&idx_path);
-            }
-
-            let bitset = ExtentBitset::create_or_open(&idx_path, file_size, BITSET_BLOCK_SIZE)
-                .map_err(|e| format!("failed to create/open extent bitset: {e}"))?;
-            Ok((bitset, evicted))
-        })
-        .await;
-
-        match result {
-            Ok(Ok((bitset, evicted))) => {
-                let bs = Arc::new(bitset);
-                let mut guard = self.bitsets.write().await;
-                for ev in evicted {
-                    guard.remove(&ev);
-                }
-                guard.insert(key, Arc::clone(&bs));
-                Some(bs)
-            }
-            Ok(Err(err)) => {
-                tracing::warn!(chat_id, msg_id, error = %err, "sparse cache init failed");
-                None
-            }
-            Err(err) => {
-                tracing::warn!(chat_id, msg_id, error = %err, "sparse cache init task panicked");
-                None
-            }
-        }
+    fn seek_path(&self, chat_id: i64, msg_id: i64) -> PathBuf {
+        self.cache_dir.join(format!("{chat_id}_{msg_id}.tgseek"))
     }
 
-    /// Persist a complete 512 KiB block (or final partial block reaching EOF) to NVMe using
-    /// write-before-set ordering so a bit is never marked cached before the bytes are written.
-    async fn persist_complete_block(
+    fn get_disk_writer(&self) -> mpsc::Sender<DiskWriteJob> {
+        let mut guard = self.disk_writer.lock();
+        if let Some(ref tx) = *guard {
+            if !tx.is_closed() {
+                return tx.clone();
+            }
+        }
+        let (tx, mut rx) = mpsc::channel::<DiskWriteJob>(DISK_WRITER_QUEUE_CAP);
+        tokio::spawn(async move {
+            while let Some(job) = rx.recv().await {
+                if job.entry.bitset.is_block_cached(job.block_idx) {
+                    continue;
+                }
+                let file = Arc::clone(&job.entry.file);
+                let bytes = job.bytes;
+                let offset = job.aligned_offset;
+                let write_res = tokio::task::spawn_blocking(move || {
+                    write_all_at_portable(&file, offset, &bytes)
+                })
+                .await;
+                match write_res {
+                    Ok(Ok(())) => {
+                        // Strictly write-before-set_block (zero-hole safety).
+                        job.entry.bitset.set_block(job.block_idx);
+                    }
+                    Ok(Err(err)) => {
+                        tracing::warn!(
+                            chat_id = job.chat_id,
+                            msg_id = job.msg_id,
+                            block_idx = job.block_idx,
+                            error = %err,
+                            "failed to write sparse cache block; bit left unset"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            chat_id = job.chat_id,
+                            msg_id = job.msg_id,
+                            block_idx = job.block_idx,
+                            error = %err,
+                            "sparse cache write task panicked; bit left unset"
+                        );
+                    }
+                }
+            }
+        });
+        *guard = Some(tx.clone());
+        tx
+    }
+
+    fn enqueue_persist_block(
         &self,
         chat_id: i64,
         msg_id: i64,
-        file_size: u64,
+        entry: &Arc<SparseEntry>,
         aligned_offset: u64,
         bytes: Bytes,
     ) {
-        let block_size = u64::from(BITSET_BLOCK_SIZE);
-        if file_size == 0 || aligned_offset % block_size != 0 {
-            return;
-        }
-        let chunk_len = bytes.len() as u64;
-        let is_full_block = chunk_len == block_size;
-        let is_final_partial =
-            chunk_len > 0 && chunk_len < block_size && aligned_offset.saturating_add(chunk_len) == file_size;
-        if !is_full_block && !is_final_partial {
-            return;
-        }
-        let Ok(block_idx) = u32::try_from(aligned_offset / block_size) else {
+        let Some(block_idx) = block_is_persistable(entry.file_size, aligned_offset, bytes.len() as u64)
+        else {
             return;
         };
-
-        let Some(bitset) = self.open_or_create_bitset(chat_id, msg_id, file_size).await else {
-            return;
-        };
-        if bitset.is_block_cached(block_idx) {
+        if entry.bitset.is_block_cached(block_idx) {
             return;
         }
+        let tx = self.get_disk_writer();
+        let job = DiskWriteJob {
+            chat_id,
+            msg_id,
+            entry: Arc::clone(entry),
+            block_idx,
+            aligned_offset,
+            bytes,
+        };
+        if tx.try_send(job).is_err() {
+            tracing::debug!(
+                chat_id,
+                msg_id,
+                block_idx,
+                "async disk writer queue full; skipping write-through for block"
+            );
+        }
+    }
 
-        let data_path = self.data_path(chat_id, msg_id);
-        let write_res = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-            let mut file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&data_path)?;
-            file.seek(SeekFrom::Start(aligned_offset))?;
-            file.write_all(&bytes)?;
-            Ok(())
-        })
-        .await;
-
+    async fn persist_block_sync(
+        &self,
+        chat_id: i64,
+        msg_id: i64,
+        entry: &Arc<SparseEntry>,
+        aligned_offset: u64,
+        bytes: Bytes,
+    ) {
+        let Some(block_idx) = block_is_persistable(entry.file_size, aligned_offset, bytes.len() as u64)
+        else {
+            return;
+        };
+        if entry.bitset.is_block_cached(block_idx) {
+            return;
+        }
+        let file = Arc::clone(&entry.file);
+        let write_res =
+            tokio::task::spawn_blocking(move || write_all_at_portable(&file, aligned_offset, &bytes))
+                .await;
         match write_res {
             Ok(Ok(())) => {
-                // Only set the bitset bit AFTER write_all has succeeded (zero-hole safety).
-                bitset.set_block(block_idx);
+                entry.bitset.set_block(block_idx);
             }
             Ok(Err(err)) => {
                 tracing::warn!(
@@ -461,55 +498,126 @@ impl LiveMtprotoBackend {
         }
     }
 
-    /// Synchronously flush all open [`ExtentBitset`] mmaps on graceful shutdown (`SIGTERM`).
-    pub async fn flush_bitsets(&self) {
-        let handles: Vec<Arc<ExtentBitset>> = {
-            let guard = self.bitsets.read().await;
-            guard.values().cloned().collect()
-        };
-        if handles.is_empty() {
-            return;
+    async fn open_or_create_sparse_entry(
+        &self,
+        chat_id: i64,
+        msg_id: i64,
+        file_size: u64,
+    ) -> Option<Arc<SparseEntry>> {
+        if file_size == 0 {
+            return None;
         }
-        let count = handles.len();
-        let res = tokio::task::spawn_blocking(move || {
-            for bs in handles {
-                if let Err(err) = bs.flush_sync() {
-                    tracing::warn!(error = %err, "extent bitset flush_sync failed");
+        let key = (chat_id, msg_id);
+        {
+            let guard = self.sparse_cache.read();
+            if let Some(entry) = guard.get(&key) {
+                if entry.file_size == file_size {
+                    return Some(Arc::clone(entry));
                 }
             }
-        })
-        .await;
-        if let Err(err) = res {
-            tracing::warn!(error = %err, "extent bitset flush task panicked");
-        } else {
-            tracing::info!(flushed_bitsets = count, "flushed extent bitsets to disk");
         }
-    }
 
-    /// Pre-connect all configured bot clients concurrently and log startup timing.
-    pub async fn warm_pool(&self) {
-        let started = Instant::now();
-        match self.ensure_clients().await {
-            Ok(clients) => {
-                tracing::info!(
-                    connected_bots = clients.len(),
-                    total_bots = self.bot_tokens.len(),
-                    elapsed_ms = started.elapsed().as_millis(),
-                    "live-mtproto client pool warm-up complete"
-                );
+        // Per-key async mutex serializes initialization for this (chat_id, msg_id) only,
+        // preventing concurrent misses from wiping a live `.tgspidx`.
+        let key_lock = {
+            let mut locks = self.sparse_locks.lock();
+            Arc::clone(
+                locks
+                    .entry(key)
+                    .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+            )
+        };
+        let _init_guard = key_lock.lock().await;
+
+        {
+            let guard = self.sparse_cache.read();
+            if let Some(entry) = guard.get(&key) {
+                if entry.file_size == file_size {
+                    return Some(Arc::clone(entry));
+                }
+            }
+        }
+
+        let cache_dir = self.cache_dir.clone();
+        let data_path = self.data_path(chat_id, msg_id);
+        let idx_path = self.idx_path(chat_id, msg_id);
+        let max_bytes = self.cache_max_bytes;
+
+        let result = tokio::task::spawn_blocking(
+            move || -> Result<(SparseEntry, Vec<(i64, i64)>), String> {
+                std::fs::create_dir_all(&cache_dir)
+                    .map_err(|e| format!("failed to create cache dir: {e}"))?;
+
+                let mut evicted = Vec::new();
+                let data_needs_create = match std::fs::metadata(&data_path) {
+                    Ok(m) => !m.is_file() || m.len() != file_size,
+                    Err(_) => true,
+                };
+
+                if data_needs_create {
+                    evicted = evict_cache_if_needed(&cache_dir, max_bytes, (chat_id, msg_id));
+                    let file = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .create(true)
+                        .truncate(false)
+                        .open(&data_path)
+                        .map_err(|e| format!("failed to open sparse data file: {e}"))?;
+                    file.set_len(file_size)
+                        .map_err(|e| format!("failed to set sparse data file length: {e}"))?;
+                    let _ = std::fs::remove_file(&idx_path);
+                }
+
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&data_path)
+                    .map_err(|e| format!("failed to reopen sparse data file: {e}"))?;
+
+                let bitset = ExtentBitset::create_or_open(&idx_path, file_size, BITSET_BLOCK_SIZE)
+                    .map_err(|e| format!("failed to create/open extent bitset: {e}"))?;
+
+                Ok((
+                    SparseEntry {
+                        bitset: Arc::new(bitset),
+                        file: Arc::new(file),
+                        file_size,
+                    },
+                    evicted,
+                ))
+            },
+        )
+        .await;
+
+        match result {
+            Ok(Ok((entry, evicted))) => {
+                let entry = Arc::new(entry);
+                {
+                    let mut guard = self.sparse_cache.write();
+                    for ev in &evicted {
+                        guard.remove(ev);
+                    }
+                    guard.insert(key, Arc::clone(&entry));
+                }
+                if !evicted.is_empty() {
+                    let mut seek_guard = self.seek_cache.write();
+                    for ev in &evicted {
+                        seek_guard.remove(ev);
+                    }
+                }
+                Some(entry)
+            }
+            Ok(Err(err)) => {
+                tracing::warn!(chat_id, msg_id, error = %err, "sparse cache init failed");
+                None
             }
             Err(err) => {
-                tracing::warn!(
-                    total_bots = self.bot_tokens.len(),
-                    elapsed_ms = started.elapsed().as_millis(),
-                    error = %err,
-                    "live-mtproto client pool warm-up failed"
-                );
+                tracing::warn!(chat_id, msg_id, error = %err, "sparse cache init task panicked");
+                None
             }
         }
     }
 
-    /// Connect and authorize all configured bot clients concurrently using [`tokio::task::JoinSet`].
     async fn ensure_clients(&self) -> Result<Vec<(usize, Client)>, BackendError> {
         {
             let guard = self.clients.read().await;
@@ -599,6 +707,25 @@ impl LiveMtprotoBackend {
         Ok(clients[pos].clone())
     }
 
+    async fn pick_client_prefer_zero(&self) -> Result<(usize, Client), BackendError> {
+        let clients = self.ensure_clients().await?;
+        if let Some(pair) = clients.iter().find(|(idx, _)| *idx == 0) {
+            return Ok(pair.clone());
+        }
+        Ok(clients[0].clone())
+    }
+
+    async fn pick_alternate_client(&self, avoid_bot_idx: usize) -> Option<(usize, Client)> {
+        let clients = self.clients.read().await;
+        if clients.len() < 2 {
+            return None;
+        }
+        clients
+            .iter()
+            .find(|(idx, _)| *idx != avoid_bot_idx)
+            .cloned()
+    }
+
     fn channel_id_from_chat_id(chat_id: i64) -> Option<i64> {
         let s = chat_id.to_string();
         let raw = s.strip_prefix("-100")?;
@@ -641,20 +768,46 @@ impl LiveMtprotoBackend {
         })
     }
 
-    fn load_from_file_refs_json(
+    async fn load_from_file_refs_json(
+        &self,
         bot_idx: usize,
         chat_id: i64,
         msg_id: i64,
-    ) -> Option<CachedDocument> {
-        let path = std::env::var("TGSTREAM_FILE_REFS_PATH")
-            .unwrap_or_else(|_| "/mnt/stremio-downloads/cache/file_refs.json".to_string());
-        let raw = std::fs::read_to_string(&path).ok()?;
-        let map: serde_json::Value = serde_json::from_str(&raw).ok()?;
-        let obj = map.as_object()?;
-        // Strictly match by bot_idx to avoid cross-bot file_reference mismatch.
-        let entry = obj.get(&format!("{bot_idx}:{chat_id}:{msg_id}"))?;
+    ) -> Option<Arc<CachedDocument>> {
+        let path = file_refs_path().clone();
+        let cache = Arc::clone(&self.file_refs_cache);
+        let lookup_key = format!("{bot_idx}:{chat_id}:{msg_id}");
 
-        Self::parse_cached_document_json(entry)
+        tokio::task::spawn_blocking(move || {
+            let meta = std::fs::metadata(&path).ok()?;
+            let mtime = meta.modified().ok()?;
+            let stamp = (mtime, meta.len());
+
+            {
+                let guard = cache.read();
+                if guard.stamp == Some(stamp) {
+                    return guard.entries.get(&lookup_key).cloned();
+                }
+            }
+
+            let raw = std::fs::read_to_string(&path).ok()?;
+            let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+            let obj = val.as_object()?;
+            let mut entries = HashMap::with_capacity(obj.len());
+            for (k, v) in obj {
+                if let Some(doc) = Self::parse_cached_document_json(v) {
+                    entries.insert(k.clone(), Arc::new(doc));
+                }
+            }
+            let found = entries.get(&lookup_key).cloned();
+            let mut guard = cache.write();
+            guard.stamp = Some(stamp);
+            guard.entries = entries;
+            found
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     async fn fetch_from_broker(
@@ -663,7 +816,7 @@ impl LiveMtprotoBackend {
         chat_id: i64,
         msg_id: i64,
         force_refresh: bool,
-    ) -> Result<CachedDocument, BackendError> {
+    ) -> Result<Arc<CachedDocument>, BackendError> {
         let sep = if self.broker_url.contains('?') { '&' } else { '?' };
         let url = format!(
             "{}{sep}chat_id={chat_id}&msg_id={msg_id}&client_idx={bot_idx}&force_refresh={force_refresh}",
@@ -694,9 +847,11 @@ impl LiveMtprotoBackend {
             BackendError::Upstream(format!("file-ref broker returned invalid JSON: {e}"))
         })?;
 
-        Self::parse_cached_document_json(&json).ok_or_else(|| {
-            BackendError::Upstream("file-ref broker JSON missing required fields".to_string())
-        })
+        Self::parse_cached_document_json(&json)
+            .map(Arc::new)
+            .ok_or_else(|| {
+                BackendError::Upstream("file-ref broker JSON missing required fields".to_string())
+            })
     }
 
     async fn resolve_document(
@@ -704,17 +859,18 @@ impl LiveMtprotoBackend {
         bot_idx: usize,
         client: &Client,
         stream_ref: &StreamRef,
-    ) -> Result<CachedDocument, BackendError> {
+    ) -> Result<Arc<CachedDocument>, BackendError> {
         let key = (bot_idx, stream_ref.chat_id, stream_ref.msg_id);
         {
-            let guard = self.doc_cache.read().await;
+            let guard = self.doc_cache.read();
             if let Some(doc) = guard.get(&key) {
-                return Ok(doc.clone());
+                return Ok(Arc::clone(doc));
             }
         }
 
-        if let Some(doc) =
-            Self::load_from_file_refs_json(bot_idx, stream_ref.chat_id, stream_ref.msg_id)
+        if let Some(doc) = self
+            .load_from_file_refs_json(bot_idx, stream_ref.chat_id, stream_ref.msg_id)
+            .await
         {
             tracing::info!(
                 bot_idx,
@@ -722,9 +878,9 @@ impl LiveMtprotoBackend {
                 msg_id = stream_ref.msg_id,
                 file_size = doc.file_size,
                 dc_id = ?doc.dc_id,
-                "resolved document from read-only file_refs.json (skipped channels.getMessages)"
+                "resolved document from cached file_refs.json"
             );
-            self.doc_cache.write().await.insert(key, doc.clone());
+            self.doc_cache.write().insert(key, Arc::clone(&doc));
             return Ok(doc);
         }
 
@@ -741,7 +897,7 @@ impl LiveMtprotoBackend {
                     dc_id = ?doc.dc_id,
                     "resolved document from loopback file-ref broker"
                 );
-                self.doc_cache.write().await.insert(key, doc.clone());
+                self.doc_cache.write().insert(key, Arc::clone(&doc));
                 return Ok(doc);
             }
             Err(e) => {
@@ -755,13 +911,10 @@ impl LiveMtprotoBackend {
             }
         }
 
-        let channel_id = Self::channel_id_from_chat_id(stream_ref.chat_id)
-            .ok_or(BackendError::NotFound)?;
+        let channel_id =
+            Self::channel_id_from_chat_id(stream_ref.chat_id).ok_or(BackendError::NotFound)?;
         let msg_id = i32::try_from(stream_ref.msg_id).map_err(|_| BackendError::NotFound)?;
 
-        // NOTE: Uses raw TL channels.getMessages with InputChannel { channel_id, access_hash: 0 }.
-        // If a channel has not been resolved by the session yet, Telegram may return CHANNEL_INVALID
-        // and require a peer access_hash lookup.
         let req = tl::functions::channels::GetMessages {
             channel: tl::enums::InputChannel::Channel(tl::types::InputChannel {
                 channel_id,
@@ -804,7 +957,7 @@ impl LiveMtprotoBackend {
                     _ => None,
                 });
                 let file_size = u64::try_from(d.size).ok()?;
-                Some(CachedDocument {
+                Some(Arc::new(CachedDocument {
                     file_size,
                     mime_type: d.mime_type,
                     file_name,
@@ -812,11 +965,11 @@ impl LiveMtprotoBackend {
                     id: d.id,
                     access_hash: d.access_hash,
                     file_reference: d.file_reference,
-                })
+                }))
             })
             .ok_or(BackendError::NotFound)?;
 
-        self.doc_cache.write().await.insert(key, doc.clone());
+        self.doc_cache.write().insert(key, Arc::clone(&doc));
         Ok(doc)
     }
 
@@ -826,62 +979,157 @@ impl LiveMtprotoBackend {
         client: &Client,
         dc_id: i32,
     ) -> Result<(), BackendError> {
-        let key = (bot_idx, dc_id);
-        {
-            if self.authed_dcs.read().await.contains(&key) {
-                return Ok(());
-            }
-        }
-        let mut guard = self.authed_dcs.write().await;
-        if guard.contains(&key) {
-            return Ok(());
-        }
-        tracing::info!(bot_idx, dc_id, "exporting authorization to foreign media DC");
-        let exported = client
-            .invoke(&tl::functions::auth::ExportAuthorization { dc_id })
-            .await
-            .map_err(|e| {
-                BackendError::Upstream(format!(
-                    "auth.exportAuthorization(bot={bot_idx},dc={dc_id}) failed: {e}"
-                ))
-            })?;
-        let tl::enums::auth::ExportedAuthorization::Authorization(exp) = exported;
-        client
-            .invoke_in_dc(
-                dc_id,
-                &tl::functions::auth::ImportAuthorization {
-                    id: exp.id,
-                    bytes: exp.bytes,
-                },
+        let cell = {
+            let mut guard = self.authed_dcs.lock();
+            Arc::clone(
+                guard
+                    .entry((bot_idx, dc_id))
+                    .or_insert_with(|| Arc::new(OnceCell::new())),
             )
-            .await
-            .map_err(|e| {
-                BackendError::Upstream(format!(
-                    "auth.importAuthorization(bot={bot_idx},dc={dc_id}) failed: {e}"
-                ))
-            })?;
-        guard.insert(key);
-        tracing::info!(bot_idx, dc_id, "foreign media DC authorized");
+        };
+        let client = client.clone();
+        cell.get_or_try_init(|| async move {
+            tracing::info!(bot_idx, dc_id, "exporting authorization to foreign media DC");
+            let exported = client
+                .invoke(&tl::functions::auth::ExportAuthorization { dc_id })
+                .await
+                .map_err(|e| {
+                    BackendError::Upstream(format!(
+                        "auth.exportAuthorization(bot={bot_idx},dc={dc_id}) failed: {e}"
+                    ))
+                })?;
+            let tl::enums::auth::ExportedAuthorization::Authorization(exp) = exported;
+            client
+                .invoke_in_dc(
+                    dc_id,
+                    &tl::functions::auth::ImportAuthorization {
+                        id: exp.id,
+                        bytes: exp.bytes,
+                    },
+                )
+                .await
+                .map_err(|e| {
+                    BackendError::Upstream(format!(
+                        "auth.importAuthorization(bot={bot_idx},dc={dc_id}) failed: {e}"
+                    ))
+                })?;
+            tracing::info!(bot_idx, dc_id, "foreign media DC authorized");
+            Ok(())
+        })
+        .await?;
         Ok(())
     }
 
-    async fn fetch_range_mtproto(
-        &self,
-        bot_idx: usize,
+    async fn invoke_get_file(
         client: &Client,
+        doc: &CachedDocument,
+        aligned_offset: u64,
+        chunk_limit: u64,
+    ) -> Result<Bytes, String> {
+        let offset_i64 =
+            i64::try_from(aligned_offset).map_err(|_| "offset exceeds i64".to_string())?;
+        let limit_i32 =
+            i32::try_from(chunk_limit).map_err(|_| "chunk limit exceeds i32".to_string())?;
+        let req = tl::functions::upload::GetFile {
+            precise: true,
+            cdn_supported: false,
+            location: tl::enums::InputFileLocation::InputDocumentFileLocation(
+                tl::types::InputDocumentFileLocation {
+                    id: doc.id,
+                    access_hash: doc.access_hash,
+                    file_reference: doc.file_reference.clone(),
+                    thumb_size: String::new(),
+                },
+            ),
+            offset: offset_i64,
+            limit: limit_i32,
+        };
+        let dc = doc.dc_id.map(i32::from).filter(|x| (1..=5).contains(x));
+        let resp = match dc {
+            Some(dc_id) => client.invoke_in_dc(dc_id, &req).await,
+            None => client.invoke(&req).await,
+        };
+        match resp {
+            Ok(tl::enums::upload::File::File(file)) => Ok(Bytes::from(file.bytes)),
+            Ok(tl::enums::upload::File::CdnRedirect(_)) => {
+                Err("telegram CDN redirect unsupported".to_string())
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Fetch a single aligned 512 KiB block from RAM LRU, sparse NVMe (`pread`), or MTProto.
+    ///
+    /// Handles `FILE_REFERENCE_EXPIRED` (refresh once from broker) and `FLOOD_WAIT_X` (fail over
+    /// to another bot or brief wait and retry once).
+    async fn fetch_aligned_block(
+        self: &Arc<Self>,
+        mut bot_idx: usize,
+        mut client: Client,
         stream_ref: &StreamRef,
-        mut doc: CachedDocument,
-        range: ByteRange,
+        mut doc: Arc<CachedDocument>,
+        sparse_opt: Option<&Arc<SparseEntry>>,
+        aligned_offset: u64,
+        sync_persist: bool,
     ) -> Result<Bytes, BackendError> {
-        if doc.file_size == 0 || range.start >= doc.file_size || range.end >= doc.file_size {
-            return Err(BackendError::RangeNotSatisfiable);
+        let block_size = u64::from(BITSET_BLOCK_SIZE);
+        let chunk_key = (stream_ref.chat_id, stream_ref.msg_id, aligned_offset);
+
+        // 1. RAM LRU hit.
+        if let Some(cached) = self.chunk_cache.lock().get(&chunk_key) {
+            return Ok(cached);
         }
 
-        let total_len = usize::try_from(range.end - range.start + 1)
-            .map_err(|_| BackendError::RangeNotSatisfiable)?;
-        let dc_opt = doc.dc_id.map(i32::from).filter(|dc| (1..=5).contains(dc));
-        if let Some(dc_id) = dc_opt {
-            if let Err(err) = self.ensure_dc_auth(bot_idx, client, dc_id).await {
+        // 2. Sparse NVMe hit (`pread`, zero open/seek/close).
+        if let Some(entry) = sparse_opt {
+            if let Ok(block_idx) = u32::try_from(aligned_offset / block_size) {
+                if entry.bitset.is_block_cached(block_idx) {
+                    let expected = doc
+                        .file_size
+                        .saturating_sub(aligned_offset)
+                        .min(block_size) as usize;
+                    if expected > 0 {
+                        let file = Arc::clone(&entry.file);
+                        let read_res = tokio::task::spawn_blocking(move || -> std::io::Result<Bytes> {
+                            let mut buf = vec![0u8; expected];
+                            read_exact_at_portable(&file, aligned_offset, &mut buf)?;
+                            Ok(Bytes::from(buf))
+                        })
+                        .await;
+                        match read_res {
+                            Ok(Ok(bytes)) => {
+                                self.chunk_cache.lock().insert(chunk_key, bytes.clone());
+                                return Ok(bytes);
+                            }
+                            Ok(Err(err)) => {
+                                tracing::warn!(
+                                    chat_id = stream_ref.chat_id,
+                                    msg_id = stream_ref.msg_id,
+                                    block_idx,
+                                    error = %err,
+                                    "sparse cache pread failed; falling back to MTProto"
+                                );
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    chat_id = stream_ref.chat_id,
+                                    msg_id = stream_ref.msg_id,
+                                    block_idx,
+                                    error = %err,
+                                    "sparse cache pread task panicked; falling back to MTProto"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. MTProto fetch (strictly 512 KiB aligned, never crosses 1 MiB boundary).
+        let bytes_until_mib = MTPROTO_BOUNDARY_BYTES - (aligned_offset % MTPROTO_BOUNDARY_BYTES);
+        let chunk_limit = MTPROTO_MAX_CHUNK_BYTES.min(bytes_until_mib);
+        if let Some(dc_id) = doc.dc_id.map(i32::from).filter(|dc| (1..=5).contains(dc)) {
+            if let Err(err) = self.ensure_dc_auth(bot_idx, &client, dc_id).await {
                 tracing::warn!(
                     bot_idx,
                     dc_id,
@@ -891,25 +1139,197 @@ impl LiveMtprotoBackend {
             }
         }
 
-        // Plan aligned 512 KiB chunks covering [range.start, range.end].
+        let mut refreshed_once = false;
+        let mut failed_over_once = false;
+
+        loop {
+            match Self::invoke_get_file(&client, &doc, aligned_offset, chunk_limit).await {
+                Ok(bytes) => {
+                    self.chunk_cache.lock().insert(chunk_key, bytes.clone());
+                    if let Some(entry) = sparse_opt {
+                        if sync_persist {
+                            self.persist_block_sync(
+                                stream_ref.chat_id,
+                                stream_ref.msg_id,
+                                entry,
+                                aligned_offset,
+                                bytes.clone(),
+                            )
+                            .await;
+                        } else {
+                            self.enqueue_persist_block(
+                                stream_ref.chat_id,
+                                stream_ref.msg_id,
+                                entry,
+                                aligned_offset,
+                                bytes.clone(),
+                            );
+                        }
+                    }
+                    return Ok(bytes);
+                }
+                Err(msg) => {
+                    if !refreshed_once && msg.contains("FILE_REFERENCE_EXPIRED") {
+                        refreshed_once = true;
+                        tracing::info!(
+                            bot_idx,
+                            chat_id = stream_ref.chat_id,
+                            msg_id = stream_ref.msg_id,
+                            "FILE_REFERENCE_EXPIRED; refreshing from broker"
+                        );
+                        let fresh = self
+                            .fetch_from_broker(
+                                bot_idx,
+                                stream_ref.chat_id,
+                                stream_ref.msg_id,
+                                true,
+                            )
+                            .await?;
+                        self.doc_cache.write().insert(
+                            (bot_idx, stream_ref.chat_id, stream_ref.msg_id),
+                            Arc::clone(&fresh),
+                        );
+                        doc = fresh;
+                        continue;
+                    }
+                    if !failed_over_once {
+                        if let Some(wait_secs) = parse_flood_wait_secs(&msg) {
+                            failed_over_once = true;
+                            tracing::warn!(
+                                bot_idx,
+                                wait_secs,
+                                chat_id = stream_ref.chat_id,
+                                msg_id = stream_ref.msg_id,
+                                "FLOOD_WAIT encountered on upload.getFile; failing over"
+                            );
+                            if let Some((alt_idx, alt_client)) =
+                                self.pick_alternate_client(bot_idx).await
+                            {
+                                bot_idx = alt_idx;
+                                client = alt_client;
+                                if let Ok(alt_doc) =
+                                    self.resolve_document(bot_idx, &client, stream_ref).await
+                                {
+                                    doc = alt_doc;
+                                }
+                                if let Some(dc_id) =
+                                    doc.dc_id.map(i32::from).filter(|dc| (1..=5).contains(dc))
+                                {
+                                    let _ = self.ensure_dc_auth(bot_idx, &client, dc_id).await;
+                                }
+                            } else if wait_secs > 0 {
+                                tokio::time::sleep(Duration::from_secs(wait_secs.min(5))).await;
+                            }
+                            continue;
+                        }
+                    }
+                    return Err(BackendError::Upstream(format!(
+                        "upload.getFile failed: {msg}"
+                    )));
+                }
+            }
+        }
+    }
+
+    /// Non-blocking bidirectional pre-warm around the stream end cursor:
+    /// `-4 MiB` behind `cursor` and `+12 MiB` ahead of `cursor`, capped to 2 concurrent calls.
+    fn spawn_bidirectional_prewarm(
+        self: &Arc<Self>,
+        bot_idx: usize,
+        client: Client,
+        stream_ref: StreamRef,
+        doc: Arc<CachedDocument>,
+        entry: Arc<SparseEntry>,
+        cursor: u64,
+    ) {
+        if entry.file_size == 0 {
+            return;
+        }
+        let block_size = u64::from(BITSET_BLOCK_SIZE);
+        let max_block = (entry.file_size - 1) / block_size;
+        let behind_start = cursor.saturating_sub(BIDIR_PREWARM_BEHIND_BYTES) / block_size;
+        let ahead_end = cursor
+            .saturating_add(BIDIR_PREWARM_AHEAD_BYTES)
+            .min(entry.file_size - 1)
+            / block_size;
+        let mut blocks_to_warm: Vec<u64> = Vec::new();
+        for b in behind_start..=ahead_end.min(max_block) {
+            let Ok(b_u32) = u32::try_from(b) else {
+                continue;
+            };
+            if !entry.bitset.is_block_cached(b_u32) {
+                blocks_to_warm.push(b);
+            }
+        }
+        if blocks_to_warm.is_empty() {
+            return;
+        }
+
+        let inner = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut set = tokio::task::JoinSet::new();
+            let mut iter = blocks_to_warm.into_iter();
+            loop {
+                while set.len() < BIDIR_PREWARM_CONCURRENCY {
+                    let Some(block) = iter.next() else {
+                        break;
+                    };
+                    let inner_c = Arc::clone(&inner);
+                    let client_c = client.clone();
+                    let sref_c = stream_ref.clone();
+                    let doc_c = Arc::clone(&doc);
+                    let entry_c = Arc::clone(&entry);
+                    let aligned_offset = block * block_size;
+                    set.spawn(async move {
+                        let _ = inner_c
+                            .fetch_aligned_block(
+                                bot_idx,
+                                client_c,
+                                &sref_c,
+                                doc_c,
+                                Some(&entry_c),
+                                aligned_offset,
+                                false,
+                            )
+                            .await;
+                    });
+                }
+                if set.join_next().await.is_none() {
+                    break;
+                }
+            }
+        });
+    }
+
+    async fn fetch_range_mtproto(
+        self: &Arc<Self>,
+        bot_idx: usize,
+        client: &Client,
+        stream_ref: &StreamRef,
+        doc: Arc<CachedDocument>,
+        range: ByteRange,
+    ) -> Result<Bytes, BackendError> {
+        if doc.file_size == 0 || range.start >= doc.file_size || range.end >= doc.file_size {
+            return Err(BackendError::RangeNotSatisfiable);
+        }
+
+        let total_len = usize::try_from(range.end - range.start + 1)
+            .map_err(|_| BackendError::RangeNotSatisfiable)?;
+
         struct ChunkPlan {
             idx: usize,
             aligned_offset: u64,
-            chunk_limit: u64,
             slice_start: usize,
             slice_len: usize,
         }
+        let block_size = u64::from(BITSET_BLOCK_SIZE);
         let mut plans: Vec<ChunkPlan> = Vec::new();
         let mut cursor = range.start;
         while cursor <= range.end {
-            let aligned_offset = (cursor / MTPROTO_OFFSET_ALIGN) * MTPROTO_OFFSET_ALIGN;
-            let bytes_until_mib = MTPROTO_BOUNDARY_BYTES - (aligned_offset % MTPROTO_BOUNDARY_BYTES);
-            let chunk_limit = MTPROTO_MAX_CHUNK_BYTES.min(bytes_until_mib);
+            let aligned_offset = (cursor / block_size) * block_size;
             let slice_start = usize::try_from(cursor - aligned_offset)
                 .map_err(|_| BackendError::RangeNotSatisfiable)?;
-            let max_in_chunk = usize::try_from(chunk_limit)
-                .map_err(|_| BackendError::RangeNotSatisfiable)?
-                .saturating_sub(slice_start);
+            let max_in_chunk = (block_size as usize).saturating_sub(slice_start);
             let remaining = usize::try_from(range.end - cursor + 1)
                 .map_err(|_| BackendError::RangeNotSatisfiable)?;
             let slice_len = remaining.min(max_in_chunk);
@@ -919,145 +1339,57 @@ impl LiveMtprotoBackend {
             plans.push(ChunkPlan {
                 idx: plans.len(),
                 aligned_offset,
-                chunk_limit,
                 slice_start,
                 slice_len,
             });
             cursor += slice_len as u64;
         }
 
-        // Pre-fill any chunks already warm in the bounded RAM LRU chunk cache.
+        let sparse_opt = self
+            .open_or_create_sparse_entry(stream_ref.chat_id, stream_ref.msg_id, doc.file_size)
+            .await;
+
         let mut results: Vec<Option<Bytes>> = vec![None; plans.len()];
-        let mut missing: Vec<usize> = Vec::new();
-        {
-            let mut guard = self.chunk_cache.write().await;
-            for p in &plans {
-                let key = (stream_ref.chat_id, stream_ref.msg_id, p.aligned_offset);
-                if let Some(cached) = guard.get(&key) {
-                    if cached.len() >= p.slice_start + p.slice_len {
-                        results[p.idx] = Some(cached);
-                        continue;
-                    }
-                }
-                missing.push(p.idx);
+        let mut batch_start = 0usize;
+        while batch_start < plans.len() {
+            let batch_end = (batch_start + MTPROTO_PARALLEL_CHUNKS).min(plans.len());
+            let mut set = tokio::task::JoinSet::new();
+            for p in &plans[batch_start..batch_end] {
+                let inner_c = Arc::clone(self);
+                let client_c = client.clone();
+                let sref_c = stream_ref.clone();
+                let doc_c = Arc::clone(&doc);
+                let sparse_c = sparse_opt.clone();
+                let idx = p.idx;
+                let aligned = p.aligned_offset;
+                set.spawn(async move {
+                    let res = inner_c
+                        .fetch_aligned_block(
+                            bot_idx,
+                            client_c,
+                            &sref_c,
+                            doc_c,
+                            sparse_c.as_ref(),
+                            aligned,
+                            false,
+                        )
+                        .await;
+                    (idx, res)
+                });
             }
+            while let Some(joined) = set.join_next().await {
+                let (idx, res) = joined
+                    .map_err(|e| BackendError::Upstream(format!("chunk task panicked: {e}")))?;
+                results[idx] = Some(res?);
+            }
+            batch_start = batch_end;
         }
 
-        // Fetch missing chunks in parallel (bounded to MTPROTO_PARALLEL_CHUNKS).
-        if !missing.is_empty() {
-            let mut batch_start = 0usize;
-            let mut refreshed_once = false;
-            while batch_start < missing.len() {
-                let batch_end = (batch_start + MTPROTO_PARALLEL_CHUNKS).min(missing.len());
-                let batch_indices = &missing[batch_start..batch_end];
-                let mut set = tokio::task::JoinSet::new();
-                for &pidx in batch_indices {
-                    let p = &plans[pidx];
-                    let c = client.clone();
-                    let d = doc.clone();
-                    let offset_i64 = i64::try_from(p.aligned_offset)
-                        .map_err(|_| BackendError::RangeNotSatisfiable)?;
-                    let limit_i32 = i32::try_from(p.chunk_limit)
-                        .map_err(|_| BackendError::RangeNotSatisfiable)?;
-                    let dc = d.dc_id.map(i32::from).filter(|x| (1..=5).contains(x));
-                    let aligned = p.aligned_offset;
-                    set.spawn(async move {
-                        let req = tl::functions::upload::GetFile {
-                            precise: true,
-                            cdn_supported: false,
-                            location: tl::enums::InputFileLocation::InputDocumentFileLocation(
-                                tl::types::InputDocumentFileLocation {
-                                    id: d.id,
-                                    access_hash: d.access_hash,
-                                    file_reference: d.file_reference,
-                                    thumb_size: String::new(),
-                                },
-                            ),
-                            offset: offset_i64,
-                            limit: limit_i32,
-                        };
-                        let resp = match dc {
-                            Some(dc_id) => c.invoke_in_dc(dc_id, &req).await,
-                            None => c.invoke(&req).await,
-                        };
-                        (pidx, aligned, resp)
-                    });
-                }
-
-                let mut need_refresh = false;
-                let mut first_err: Option<String> = None;
-                let mut fetched_blocks: Vec<(u64, Bytes)> = Vec::new();
-                while let Some(joined) = set.join_next().await {
-                    let (pidx, aligned, resp) = joined
-                        .map_err(|e| BackendError::Upstream(format!("chunk task panicked: {e}")))?;
-                    match resp {
-                        Ok(tl::enums::upload::File::File(file)) => {
-                            let b = Bytes::from(file.bytes);
-                            results[pidx] = Some(b.clone());
-                            fetched_blocks.push((aligned, b.clone()));
-                            let mut guard = self.chunk_cache.write().await;
-                            guard.insert((stream_ref.chat_id, stream_ref.msg_id, aligned), b);
-                        }
-                        Ok(tl::enums::upload::File::CdnRedirect(_)) => {
-                            first_err.get_or_insert_with(|| {
-                                "telegram CDN redirect unsupported".to_string()
-                            });
-                        }
-                        Err(e) => {
-                            let msg = e.to_string();
-                            if !refreshed_once && msg.contains("FILE_REFERENCE_EXPIRED") {
-                                need_refresh = true;
-                            } else {
-                                first_err
-                                    .get_or_insert_with(|| format!("upload.getFile failed: {msg}"));
-                            }
-                        }
-                    }
-                }
-
-                // Write-through complete 512 KiB blocks (or final partial block) to sparse NVMe.
-                for (aligned, b) in fetched_blocks {
-                    self.persist_complete_block(
-                        stream_ref.chat_id,
-                        stream_ref.msg_id,
-                        doc.file_size,
-                        aligned,
-                        b,
-                    )
-                    .await;
-                }
-
-                if need_refresh && !refreshed_once {
-                    tracing::info!(
-                        bot_idx,
-                        chat_id = stream_ref.chat_id,
-                        msg_id = stream_ref.msg_id,
-                        "FILE_REFERENCE_EXPIRED in parallel batch; refreshing from broker and retrying batch"
-                    );
-                    refreshed_once = true;
-                    let fresh = self
-                        .fetch_from_broker(bot_idx, stream_ref.chat_id, stream_ref.msg_id, true)
-                        .await?;
-                    self.doc_cache.write().await.insert(
-                        (bot_idx, stream_ref.chat_id, stream_ref.msg_id),
-                        fresh.clone(),
-                    );
-                    doc = fresh;
-                    continue;
-                }
-                if let Some(err) = first_err {
-                    return Err(BackendError::Upstream(err));
-                }
-                batch_start = batch_end;
-            }
-        }
-
-        // Assemble exact requested byte range in order.
         let mut out = Vec::with_capacity(total_len);
         for p in &plans {
-            let chunk = results[p.idx]
-                .as_ref()
-                .ok_or_else(|| BackendError::Upstream("missing chunk after parallel fetch".to_string()))?;
+            let chunk = results[p.idx].as_ref().ok_or_else(|| {
+                BackendError::Upstream("missing chunk after parallel fetch".to_string())
+            })?;
             if chunk.len() <= p.slice_start {
                 return Err(BackendError::Upstream(
                     "short read from telegram upload.getFile".to_string(),
@@ -1071,8 +1403,246 @@ impl LiveMtprotoBackend {
                 ));
             }
         }
-
         Ok(Bytes::from(out))
+    }
+
+    async fn read_or_fetch_window(
+        self: &Arc<Self>,
+        bot_idx: usize,
+        client: &Client,
+        stream_ref: &StreamRef,
+        doc: &Arc<CachedDocument>,
+        entry: &Arc<SparseEntry>,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<u8>, BackendError> {
+        if end < start || entry.file_size == 0 {
+            return Ok(Vec::new());
+        }
+        let block_size = u64::from(BITSET_BLOCK_SIZE);
+        let first_block = start / block_size;
+        let last_block = end / block_size;
+        let blocks: Vec<u64> = (first_block..=last_block).collect();
+        let mut fetched: HashMap<u64, Bytes> = HashMap::with_capacity(blocks.len());
+
+        let mut set = tokio::task::JoinSet::new();
+        let mut iter = blocks.into_iter();
+        loop {
+            while set.len() < BIDIR_PREWARM_CONCURRENCY {
+                let Some(block) = iter.next() else {
+                    break;
+                };
+                let inner_c = Arc::clone(self);
+                let client_c = client.clone();
+                let sref_c = stream_ref.clone();
+                let doc_c = Arc::clone(doc);
+                let entry_c = Arc::clone(entry);
+                let aligned_offset = block * block_size;
+                set.spawn(async move {
+                    let data = inner_c
+                        .fetch_aligned_block(
+                            bot_idx,
+                            client_c,
+                            &sref_c,
+                            doc_c,
+                            Some(&entry_c),
+                            aligned_offset,
+                            true,
+                        )
+                        .await?;
+                    Ok::<(u64, Bytes), BackendError>((aligned_offset, data))
+                });
+            }
+            match set.join_next().await {
+                Some(Ok(Ok((off, data)))) => {
+                    fetched.insert(off, data);
+                }
+                Some(Ok(Err(e))) => return Err(e),
+                Some(Err(e)) => {
+                    return Err(BackendError::Upstream(format!(
+                        "warm window task panicked: {e}"
+                    )));
+                }
+                None => break,
+            }
+        }
+
+        let total_len = usize::try_from(end - start + 1)
+            .map_err(|_| BackendError::RangeNotSatisfiable)?;
+        let mut out = Vec::with_capacity(total_len);
+        for block in first_block..=last_block {
+            let aligned = block * block_size;
+            let Some(chunk) = fetched.get(&aligned) else {
+                continue;
+            };
+            let s = start.saturating_sub(aligned) as usize;
+            let e = (end.saturating_sub(aligned).saturating_add(1) as usize).min(chunk.len());
+            if s < e {
+                out.extend_from_slice(&chunk[s..e]);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Live Telegram MTProto streaming backend with persistent sparse NVMe write-through cache.
+pub struct LiveMtprotoBackend {
+    inner: Arc<Inner>,
+}
+
+impl LiveMtprotoBackend {
+    /// Construct a new [`LiveMtprotoBackend`] without immediately connecting.
+    ///
+    /// Call [`LiveMtprotoBackend::warm_pool`] in the background after binding the socket to
+    /// pre-connect all bots in parallel.
+    pub fn new(
+        cache_dir: PathBuf,
+        api_id: i32,
+        api_hash: String,
+        bot_tokens: Vec<String>,
+    ) -> Self {
+        let session_dir = cache_dir.join("sessions");
+        let cache_max_bytes = cache_max_bytes_from_env();
+        let broker_url = std::env::var("TGSTREAM_FILE_REF_BROKER_URL")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| DEFAULT_FILE_REF_BROKER_URL.to_string());
+        let http_client = reqwest::Client::builder()
+            .timeout(BROKER_HTTP_TIMEOUT)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            inner: Arc::new(Inner {
+                disk: DiskCacheBackend::new(cache_dir.clone()),
+                cache_dir,
+                cache_max_bytes,
+                api_id,
+                api_hash,
+                bot_tokens,
+                session_dir,
+                broker_url,
+                http_client,
+                clients: AsyncRwLock::new(Vec::new()),
+                rr_cursor: AtomicUsize::new(0),
+                doc_cache: SyncRwLock::new(HashMap::new()),
+                file_refs_cache: Arc::new(SyncRwLock::new(FileRefsCache::default())),
+                authed_dcs: SyncMutex::new(HashMap::new()),
+                chunk_cache: SyncMutex::new(ChunkCache::default()),
+                sparse_cache: SyncRwLock::new(HashMap::new()),
+                sparse_locks: SyncMutex::new(HashMap::new()),
+                seek_cache: SyncRwLock::new(HashMap::new()),
+                disk_writer: SyncMutex::new(None),
+            }),
+        }
+    }
+
+    /// Build a [`LiveMtprotoBackend`] from environment variables (`API_ID`, `API_HASH`,
+    /// `BOT_TOKEN`, and `MULTI_TOKEN1..5,7,8`).
+    ///
+    /// Returns `None` if any required credential is missing or empty so callers can
+    /// gracefully fall back to [`DiskCacheBackend`].
+    pub fn from_env(cache_dir: PathBuf) -> Option<Self> {
+        let api_id: i32 = std::env::var("API_ID").ok()?.trim().parse().ok()?;
+        let api_hash = std::env::var("API_HASH").ok()?.trim().to_string();
+        if api_hash.is_empty() {
+            return None;
+        }
+        let mut bot_tokens: Vec<String> = Vec::new();
+        if let Ok(primary) = std::env::var("BOT_TOKEN") {
+            let trimmed = primary.trim();
+            if !trimmed.is_empty() {
+                bot_tokens.push(trimmed.to_string());
+            }
+        }
+        let bots = mtproto_core::parse_multi_tokens_from_std_env();
+        for b in bots {
+            if !bot_tokens.iter().any(|t| t == &b.token) {
+                bot_tokens.push(b.token);
+            }
+        }
+        if bot_tokens.is_empty() {
+            return None;
+        }
+        let backend = Self::new(cache_dir, api_id, api_hash, bot_tokens);
+        tracing::info!(
+            bot_clients = backend.inner.bot_tokens.len(),
+            session_dir = %backend.inner.session_dir.display(),
+            cache_max_bytes = backend.inner.cache_max_bytes,
+            ram_chunk_cap = MAX_CACHED_CHUNKS,
+            "live-mtproto backend configured"
+        );
+        Some(backend)
+    }
+
+    /// Synchronously flush all open [`ExtentBitset`] mmaps on graceful shutdown (`SIGTERM`).
+    pub async fn flush_bitsets(&self) {
+        let handles: Vec<Arc<ExtentBitset>> = {
+            let guard = self.inner.sparse_cache.read();
+            guard.values().map(|e| Arc::clone(&e.bitset)).collect()
+        };
+        if handles.is_empty() {
+            return;
+        }
+        let count = handles.len();
+        let res = tokio::task::spawn_blocking(move || {
+            for bs in handles {
+                if let Err(err) = bs.flush_sync() {
+                    tracing::warn!(error = %err, "extent bitset flush_sync failed");
+                }
+            }
+        })
+        .await;
+        if let Err(err) = res {
+            tracing::warn!(error = %err, "extent bitset flush task panicked");
+        } else {
+            tracing::info!(flushed_bitsets = count, "flushed extent bitsets to disk");
+        }
+    }
+
+    /// Pre-connect all configured bot clients concurrently, then pre-authenticate DC 4 in the
+    /// background so the first uncached click skips cross-DC export/import latency.
+    pub async fn warm_pool(&self) {
+        let started = Instant::now();
+        match self.inner.ensure_clients().await {
+            Ok(clients) => {
+                tracing::info!(
+                    connected_bots = clients.len(),
+                    total_bots = self.inner.bot_tokens.len(),
+                    elapsed_ms = started.elapsed().as_millis(),
+                    "live-mtproto client pool warm-up complete"
+                );
+                let inner = Arc::clone(&self.inner);
+                tokio::spawn(async move {
+                    let mut set = tokio::task::JoinSet::new();
+                    for (bot_idx, client) in clients {
+                        let inner_c = Arc::clone(&inner);
+                        set.spawn(async move {
+                            if let Err(err) = inner_c
+                                .ensure_dc_auth(bot_idx, &client, DEFAULT_DC_PREAUTH)
+                                .await
+                            {
+                                tracing::debug!(
+                                    bot_idx,
+                                    dc_id = DEFAULT_DC_PREAUTH,
+                                    error = %err,
+                                    "background DC pre-auth failed"
+                                );
+                            }
+                        });
+                    }
+                    while set.join_next().await.is_some() {}
+                });
+            }
+            Err(err) => {
+                tracing::warn!(
+                    total_bots = self.inner.bot_tokens.len(),
+                    elapsed_ms = started.elapsed().as_millis(),
+                    error = %err,
+                    "live-mtproto client pool warm-up failed"
+                );
+            }
+        }
     }
 }
 
@@ -1082,17 +1652,17 @@ impl StreamBackend for LiveMtprotoBackend {
         stream_ref: &StreamRef,
     ) -> BoxFuture<'_, Result<StreamFileMeta, BackendError>> {
         let stream_ref = stream_ref.clone();
+        let inner = Arc::clone(&self.inner);
         Box::pin(async move {
-            // Skip DiskCacheBackend shortcut if this file is managed by a sparse `.tgspidx`.
-            if !self.idx_path(stream_ref.chat_id, stream_ref.msg_id).exists() {
-                match self.disk.file_meta(&stream_ref).await {
+            if !inner.idx_path(stream_ref.chat_id, stream_ref.msg_id).exists() {
+                match inner.disk.file_meta(&stream_ref).await {
                     Ok(meta) => return Ok(meta),
                     Err(BackendError::NotFound) => {}
                     Err(err) => return Err(err),
                 }
             }
-            let (bot_idx, client) = self.pick_client().await?;
-            let doc = self.resolve_document(bot_idx, &client, &stream_ref).await?;
+            let (bot_idx, client) = inner.pick_client().await?;
+            let doc = inner.resolve_document(bot_idx, &client, &stream_ref).await?;
             Ok(doc.to_stream_meta())
         })
     }
@@ -1103,25 +1673,324 @@ impl StreamBackend for LiveMtprotoBackend {
         range: ByteRange,
     ) -> BoxFuture<'_, Result<Bytes, BackendError>> {
         let stream_ref = stream_ref.clone();
+        let inner = Arc::clone(&self.inner);
         Box::pin(async move {
             if range.end < range.start {
                 return Err(BackendError::RangeNotSatisfiable);
             }
             let canonical_key = format!("{}_{}", stream_ref.chat_id, stream_ref.msg_id);
-            let idx_exists = self.idx_path(stream_ref.chat_id, stream_ref.msg_id).exists();
-            // Zero-hole safety: only read sparse files via DiskCacheBackend when the entire range
-            // is marked cached in the `.tgspidx` bitset.
+            let idx_exists = inner.idx_path(stream_ref.chat_id, stream_ref.msg_id).exists();
             if !idx_exists || self.is_range_cached_on_disk(&canonical_key, range) {
-                match self.disk.read_range(&stream_ref, range).await {
+                match inner.disk.read_range(&stream_ref, range).await {
                     Ok(bytes) => return Ok(bytes),
                     Err(BackendError::NotFound) => {}
                     Err(err) => return Err(err),
                 }
             }
-            let (bot_idx, client) = self.pick_client().await?;
-            let doc = self.resolve_document(bot_idx, &client, &stream_ref).await?;
-            self.fetch_range_mtproto(bot_idx, &client, &stream_ref, doc, range)
+            let (bot_idx, client) = inner.pick_client().await?;
+            let doc = inner.resolve_document(bot_idx, &client, &stream_ref).await?;
+            inner
+                .fetch_range_mtproto(bot_idx, &client, &stream_ref, doc, range)
                 .await
+        })
+    }
+
+    fn open_stream(
+        &self,
+        stream_ref: &StreamRef,
+        range_spec: Option<RangeSpec>,
+        is_head: bool,
+        allow_accel: bool,
+    ) -> BoxFuture<'_, Result<StreamOpenResult, BackendError>> {
+        let stream_ref = stream_ref.clone();
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move {
+            // Fast path for legacy non-sparse complete files on disk.
+            if !inner.idx_path(stream_ref.chat_id, stream_ref.msg_id).exists() {
+                match inner
+                    .disk
+                    .open_stream(&stream_ref, range_spec, is_head, allow_accel)
+                    .await
+                {
+                    Ok(res) => return Ok(res),
+                    Err(BackendError::NotFound) => {}
+                    Err(err) => return Err(err),
+                }
+            }
+
+            // Single lookup: resolve (bot_idx, client, doc) once per HTTP request.
+            let (bot_idx, client) = inner.pick_client().await?;
+            let doc = inner.resolve_document(bot_idx, &client, &stream_ref).await?;
+            let meta = doc.to_stream_meta();
+
+            let range = match range_spec {
+                Some(spec) => resolve_range(spec, meta.file_size)
+                    .map_err(|()| BackendError::RangeNotSatisfiable)?,
+                None => ByteRange {
+                    start: 0,
+                    end: meta.file_size.saturating_sub(1),
+                },
+            };
+
+            if is_head || meta.file_size == 0 {
+                return Ok(StreamOpenResult::Head { meta, range });
+            }
+
+            let sparse_opt = inner
+                .open_or_create_sparse_entry(stream_ref.chat_id, stream_ref.msg_id, meta.file_size)
+                .await;
+
+            // Zero-copy X-Accel-Redirect offload when the full requested range is cached.
+            if allow_accel {
+                if let Some(ref entry) = sparse_opt {
+                    let bs = u64::from(BITSET_BLOCK_SIZE);
+                    if let (Ok(sb), Some(eb_u64)) = (
+                        u32::try_from(range.start / bs),
+                        (range.end / bs).checked_add(1),
+                    ) {
+                        if let Ok(eb) = u32::try_from(eb_u64) {
+                            if range.end < entry.file_size && entry.bitset.is_range_cached(sb, eb) {
+                                return Ok(StreamOpenResult::Accel {
+                                    meta,
+                                    range,
+                                    accel_path: format!(
+                                        "{X_ACCEL_CACHE_PREFIX}{}_{}",
+                                        stream_ref.chat_id, stream_ref.msg_id
+                                    ),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            let block_size = u64::from(BITSET_BLOCK_SIZE);
+            let start_block = range.start / block_size;
+            let end_block = range.end / block_size;
+            let (tx, stream) = ChannelByteStream::channel(STREAM_CHANNEL_CAP);
+
+            tokio::spawn(async move {
+                let mut in_flight: VecDeque<(
+                    u64,
+                    tokio::task::JoinHandle<Result<Bytes, BackendError>>,
+                )> = VecDeque::with_capacity(STREAM_PREFETCH_WINDOW);
+                let mut next_block = start_block;
+                let mut completed_cleanly = true;
+
+                loop {
+                    while in_flight.len() < STREAM_PREFETCH_WINDOW && next_block <= end_block {
+                        let block = next_block;
+                        let aligned_offset = block * block_size;
+                        let inner_c = Arc::clone(&inner);
+                        let client_c = client.clone();
+                        let sref_c = stream_ref.clone();
+                        let doc_c = Arc::clone(&doc);
+                        let sparse_c = sparse_opt.clone();
+                        let handle = tokio::spawn(async move {
+                            inner_c
+                                .fetch_aligned_block(
+                                    bot_idx,
+                                    client_c,
+                                    &sref_c,
+                                    doc_c,
+                                    sparse_c.as_ref(),
+                                    aligned_offset,
+                                    false,
+                                )
+                                .await
+                        });
+                        in_flight.push_back((aligned_offset, handle));
+                        next_block += 1;
+                    }
+
+                    let Some((aligned_offset, handle)) = in_flight.pop_front() else {
+                        break;
+                    };
+
+                    match handle.await {
+                        Ok(Ok(chunk)) => {
+                            let slice_start =
+                                range.start.saturating_sub(aligned_offset) as usize;
+                            let slice_end = (range
+                                .end
+                                .saturating_sub(aligned_offset)
+                                .saturating_add(1) as usize)
+                                .min(chunk.len());
+                            if slice_start >= slice_end {
+                                let _ = tx
+                                    .send(Err(BackendError::Upstream(
+                                        "short read from telegram upload.getFile".to_string(),
+                                    )))
+                                    .await;
+                                completed_cleanly = false;
+                                break;
+                            }
+                            let payload = chunk.slice(slice_start..slice_end);
+                            if tx.send(Ok(payload)).await.is_err() {
+                                // Client disconnected: stop immediately & abort in-flight RPCs.
+                                completed_cleanly = false;
+                                break;
+                            }
+                        }
+                        Ok(Err(err)) => {
+                            let _ = tx.send(Err(err)).await;
+                            completed_cleanly = false;
+                            break;
+                        }
+                        Err(join_err) => {
+                            let _ = tx
+                                .send(Err(BackendError::Upstream(format!(
+                                    "stream block task panicked: {join_err}"
+                                ))))
+                                .await;
+                            completed_cleanly = false;
+                            break;
+                        }
+                    }
+                }
+
+                if !completed_cleanly {
+                    for (_, h) in in_flight {
+                        h.abort();
+                    }
+                    return;
+                }
+
+                if let Some(entry) = sparse_opt {
+                    inner.spawn_bidirectional_prewarm(
+                        bot_idx,
+                        client,
+                        stream_ref,
+                        doc,
+                        entry,
+                        range.end,
+                    );
+                }
+            });
+
+            Ok(StreamOpenResult::Stream {
+                meta,
+                range,
+                body: Box::pin(stream),
+            })
+        })
+    }
+
+    fn warm_stream(&self, stream_ref: &StreamRef) -> BoxFuture<'_, Result<(), BackendError>> {
+        let stream_ref = stream_ref.clone();
+        let inner = Arc::clone(&self.inner);
+        Box::pin(async move {
+            let (bot_idx, client) = inner.pick_client_prefer_zero().await?;
+            let doc = inner.resolve_document(bot_idx, &client, &stream_ref).await?;
+            if doc.file_size == 0 {
+                return Ok(());
+            }
+            let Some(entry) = inner
+                .open_or_create_sparse_entry(stream_ref.chat_id, stream_ref.msg_id, doc.file_size)
+                .await
+            else {
+                return Ok(());
+            };
+
+            let file_size = entry.file_size;
+            let head_end = PREWARM_HEAD_BYTES.min(file_size).saturating_sub(1);
+            let tail_start = file_size.saturating_sub(PREWARM_TAIL_BYTES);
+            let tail_end = file_size.saturating_sub(1);
+
+            let head = inner
+                .read_or_fetch_window(bot_idx, &client, &stream_ref, &doc, &entry, 0, head_end)
+                .await?;
+            let tail = if tail_start > head_end {
+                inner
+                    .read_or_fetch_window(
+                        bot_idx,
+                        &client,
+                        &stream_ref,
+                        &doc,
+                        &entry,
+                        tail_start,
+                        tail_end,
+                    )
+                    .await?
+            } else {
+                Vec::new()
+            };
+
+            let seek_path = inner.seek_path(stream_ref.chat_id, stream_ref.msg_id);
+            let chat_id = stream_ref.chat_id;
+            let msg_id = stream_ref.msg_id;
+
+            let parsed = tokio::task::spawn_blocking(move || -> Option<SeekIndex> {
+                let seek_opt = if let Ok(meta) = parse_mkv(&head) {
+                    let seg_off = meta.segment_data_offset.unwrap_or(0);
+                    meta.cues_offset.and_then(|cues_off| {
+                        let abs_cues = seg_off.saturating_add(cues_off);
+                        if !tail.is_empty() && abs_cues >= tail_start && abs_cues < file_size {
+                            let rel = (abs_cues - tail_start) as usize;
+                            parse_mkv_cues(
+                                &tail[rel..],
+                                meta.timestamp_scale_ns,
+                                seg_off,
+                                meta.duration_ms,
+                                MAX_SEEK_KEYFRAMES,
+                            )
+                        } else if abs_cues < head.len() as u64 {
+                            parse_mkv_cues(
+                                &head[abs_cues as usize..],
+                                meta.timestamp_scale_ns,
+                                seg_off,
+                                meta.duration_ms,
+                                MAX_SEEK_KEYFRAMES,
+                            )
+                        } else {
+                            None
+                        }
+                    })
+                } else {
+                    parse_mp4_seek_index(&head, MAX_SEEK_KEYFRAMES).or_else(|| {
+                        if !tail.is_empty() {
+                            parse_mp4_seek_index(&tail, MAX_SEEK_KEYFRAMES)
+                        } else {
+                            None
+                        }
+                    })
+                };
+
+                if let Some(ref seek_idx) = seek_opt {
+                    let encoded = seek_idx.encode();
+                    let tmp_path = seek_path.with_extension("tgseek.tmp");
+                    if let Err(err) = std::fs::write(&tmp_path, &encoded)
+                        .and_then(|()| std::fs::rename(&tmp_path, &seek_path))
+                    {
+                        tracing::warn!(
+                            chat_id,
+                            msg_id,
+                            error = %err,
+                            "failed to persist .tgseek index atomically"
+                        );
+                    }
+                }
+                seek_opt
+            })
+            .await;
+
+            if let Ok(Some(seek_idx)) = parsed {
+                let keyframes = seek_idx.entries.len();
+                let container = seek_idx.container;
+                inner
+                    .seek_cache
+                    .write()
+                    .insert((stream_ref.chat_id, stream_ref.msg_id), Arc::new(seek_idx));
+                tracing::info!(
+                    chat_id = stream_ref.chat_id,
+                    msg_id = stream_ref.msg_id,
+                    container,
+                    keyframes,
+                    "warm_stream persisted .tgseek index"
+                );
+            }
+
+            Ok(())
         })
     }
 
@@ -1130,33 +1999,34 @@ impl StreamBackend for LiveMtprotoBackend {
             return false;
         }
         if let Some((chat_id, msg_id)) = parse_canonical_key(cache_key) {
-            let idx_path = self.idx_path(chat_id, msg_id);
+            let bs = u64::from(BITSET_BLOCK_SIZE);
+            let Ok(start_block) = u32::try_from(range.start / bs) else {
+                return false;
+            };
+            let Some(end_block_u64) = (range.end / bs).checked_add(1) else {
+                return false;
+            };
+            let Ok(end_block) = u32::try_from(end_block_u64) else {
+                return false;
+            };
+
+            // Zero-syscall fast path when entry is already open in memory.
+            if let Some(guard) = self.inner.sparse_cache.try_read() {
+                if let Some(entry) = guard.get(&(chat_id, msg_id)) {
+                    return range.end < entry.file_size
+                        && entry.bitset.is_range_cached(start_block, end_block);
+                }
+            }
+
+            let idx_path = self.inner.idx_path(chat_id, msg_id);
             if idx_path.exists() {
-                let data_path = self.data_path(chat_id, msg_id);
-                if !data_path.is_file() {
-                    return false;
-                }
-                let bs = u64::from(BITSET_BLOCK_SIZE);
-                let Ok(start_block) = u32::try_from(range.start / bs) else {
-                    return false;
-                };
-                let Some(end_block_u64) = (range.end / bs).checked_add(1) else {
-                    return false;
-                };
-                let Ok(end_block) = u32::try_from(end_block_u64) else {
-                    return false;
-                };
-
-                if let Ok(guard) = self.bitsets.try_read() {
-                    if let Some(bitset) = guard.get(&(chat_id, msg_id)) {
-                        return range.end < bitset.header().file_size
-                            && bitset.is_range_cached(start_block, end_block);
-                    }
-                }
-
+                let data_path = self.inner.data_path(chat_id, msg_id);
                 let Ok(meta) = std::fs::metadata(&data_path) else {
                     return false;
                 };
+                if !meta.is_file() {
+                    return false;
+                }
                 let file_size = meta.len();
                 if range.end >= file_size {
                     return false;
@@ -1167,12 +2037,24 @@ impl StreamBackend for LiveMtprotoBackend {
                     return false;
                 };
                 let cached = bitset.is_range_cached(start_block, end_block);
-                if let Ok(mut guard) = self.bitsets.try_write() {
-                    guard.entry((chat_id, msg_id)).or_insert_with(|| Arc::new(bitset));
+                if let Ok(file) = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&data_path)
+                {
+                    if let Some(mut guard) = self.inner.sparse_cache.try_write() {
+                        guard.entry((chat_id, msg_id)).or_insert_with(|| {
+                            Arc::new(SparseEntry {
+                                bitset: Arc::new(bitset),
+                                file: Arc::new(file),
+                                file_size,
+                            })
+                        });
+                    }
                 }
                 return cached;
             }
         }
-        self.disk.is_range_cached_on_disk(cache_key, range)
+        self.inner.disk.is_range_cached_on_disk(cache_key, range)
     }
 }

@@ -10,7 +10,7 @@ path = "src/main.rs"
 
 [features]
 default = []
-live-mtproto = ["dep:grammers-client", "dep:base64", "dep:reqwest", "dep:spill-cache"]
+live-mtproto = ["dep:grammers-client", "dep:base64", "dep:reqwest", "dep:spill-cache", "dep:prober"]
 
 [dependencies]
 anyhow.workspace = true
@@ -20,6 +20,8 @@ clap.workspace = true
 control-plane = { path = "../../crates/control-plane" }
 grammers-client = { version = "0.12.0", optional = true }
 mtproto-core = { path = "../../crates/mtproto-core" }
+parking_lot.workspace = true
+prober = { path = "../../crates/prober", optional = true }
 reqwest = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true

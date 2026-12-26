@@ -75,7 +75,7 @@ jobs:
           retention-days: 14
 
   live-features-check:
-    if: startsWith(github.ref, 'refs/heads/feat/') || github.event_name == 'workflow_dispatch'
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/feat/') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-22.04
     defaults:
       run:

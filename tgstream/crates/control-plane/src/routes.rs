@@ -5,23 +5,28 @@
 //! - `GET /internal/health`
 //! - `GET /internal/stats`
 //! - `GET /internal/metrics`
+//! - `POST /internal/warm`
 //! - `GET /dl/{token}/{id}/{name}` & `HEAD /dl/{token}/{id}/{name}`
 //! - `GET /dl-rs/{token}/{id}/{name}` & `HEAD /dl-rs/{token}/{id}/{name}`
 //! - `GET /nuvio/{token}/collections/{bucket}.json` (5 buckets)
 
 use crate::auth::{verify_link_signature, verify_token_in_set, AuthConfig};
-use crate::backend::{BackendError, ByteRange, StreamBackend};
+use crate::backend::{BackendError, ByteRange, ByteStream, StreamBackend, StreamOpenResult};
 use crate::telemetry::{FlightRecorder, METRICS};
-use crate::url_codec::decode_stream_ref;
+use crate::url_codec::{decode_stream_ref, StreamRef};
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
+use futures_core::Stream;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Nginx X-Accel-Redirect internal cache location prefix for `/dl-rs/`.
@@ -79,6 +84,27 @@ impl Drop for ActiveStreamGuard {
     }
 }
 
+struct GuardedByteStream {
+    inner: ByteStream,
+    _guard: ActiveStreamGuard,
+}
+
+impl Stream for GuardedByteStream {
+    type Item = Result<Bytes, BackendError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.inner.as_mut().poll_next(cx)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct WarmRequest {
+    chat_id: i64,
+    msg_id: i64,
+    #[serde(default)]
+    quality_id: Option<String>,
+}
+
 #[derive(Debug, Deserialize, Default)]
 pub struct DlQuery {
     pub exp: Option<i64>,
@@ -113,6 +139,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/internal/health", get(internal_health))
         .route("/internal/stats", get(internal_stats))
         .route("/internal/metrics", get(internal_metrics))
+        .route("/internal/warm", post(internal_warm))
         .route("/dl/{token}/{id}/{name}", get(dl_get).head(dl_head))
         .route(
             "/dl-rs/{token}/{id}/{name}",
@@ -169,6 +196,26 @@ async fn internal_metrics() -> Response {
             HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
         )],
         body,
+    )
+        .into_response()
+}
+
+async fn internal_warm(State(state): State<AppState>, Json(req): Json<WarmRequest>) -> Response {
+    METRICS.requests_total.fetch_add(1, Ordering::Relaxed);
+    let Some(backend) = state.backend else {
+        return (StatusCode::SERVICE_UNAVAILABLE, "backend unavailable").into_response();
+    };
+    let stream_ref = StreamRef {
+        chat_id: req.chat_id,
+        msg_id: req.msg_id,
+        quality_id: req.quality_id,
+    };
+    tokio::spawn(async move {
+        let _ = backend.warm_stream(&stream_ref).await;
+    });
+    (
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({ "status": "accepted" })),
     )
         .into_response()
 }
@@ -280,19 +327,6 @@ fn backend_error_response(err: BackendError, file_size: Option<u64>) -> Response
     }
 }
 
-fn range_not_satisfiable_response(file_size: u64) -> Response {
-    let mut resp_headers = HeaderMap::new();
-    if let Ok(val) = HeaderValue::from_str(&format!("bytes */{file_size}")) {
-        resp_headers.insert(header::CONTENT_RANGE, val);
-    }
-    (
-        StatusCode::RANGE_NOT_SATISFIABLE,
-        resp_headers,
-        "range not satisfiable",
-    )
-        .into_response()
-}
-
 fn set_content_headers(
     resp_headers: &mut HeaderMap,
     mime_type: &str,
@@ -359,113 +393,101 @@ async fn handle_dl(
         return (StatusCode::BAD_REQUEST, "invalid stream id").into_response();
     };
 
-    let _active = ActiveStreamGuard::new();
+    let active = ActiveStreamGuard::new();
 
     if let Some(ref backend) = state.backend {
-        let meta = match backend.file_meta(&stream_ref).await {
-            Ok(m) => m,
-            Err(err) => return backend_error_response(err, None),
-        };
-
-        let (mut status, mut range, mut is_partial) =
+        let range_spec =
             if let Some(raw_range) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
                 match parse_range_spec(raw_range) {
-                    Ok(Some(spec)) => match resolve_range(spec, meta.file_size) {
-                        Ok(byte_range) => {
-                            METRICS.range_requests_total.fetch_add(1, Ordering::Relaxed);
-                            (StatusCode::PARTIAL_CONTENT, byte_range, true)
-                        }
-                        Err(()) => return range_not_satisfiable_response(meta.file_size),
-                    },
-                    Ok(None) => (
-                        StatusCode::OK,
-                        ByteRange {
-                            start: 0,
-                            end: meta.file_size.saturating_sub(1),
-                        },
-                        false,
-                    ),
-                    Err(()) => return range_not_satisfiable_response(meta.file_size),
+                    Ok(spec) => spec,
+                    Err(()) => {
+                        return (
+                            StatusCode::RANGE_NOT_SATISFIABLE,
+                            "range not satisfiable",
+                        )
+                            .into_response();
+                    }
                 }
-            } else {
-                (
-                    StatusCode::OK,
-                    ByteRange {
-                        start: 0,
-                        end: meta.file_size.saturating_sub(1),
-                    },
-                    false,
-                )
-            };
-
-        let mut resp_headers = HeaderMap::new();
-        let full_len = if meta.file_size == 0 { 0 } else { range.len() };
-
-        if is_rs
-            && state.x_accel_enabled
-            && meta.file_size > 0
-        {
-            let canonical_key = format!("{}_{}", stream_ref.chat_id, stream_ref.msg_id);
-            let accel_key = if backend.is_range_cached_on_disk(&canonical_key, range) {
-                Some(canonical_key)
-            } else if backend.is_range_cached_on_disk(&id, range) {
-                Some(id.clone())
             } else {
                 None
             };
-            if let Some(key) = accel_key {
+
+        let is_partial = range_spec.is_some();
+        let status = if is_partial {
+            METRICS.range_requests_total.fetch_add(1, Ordering::Relaxed);
+            StatusCode::PARTIAL_CONTENT
+        } else {
+            StatusCode::OK
+        };
+
+        let allow_accel = is_rs && state.x_accel_enabled;
+        let opened = match backend
+            .open_stream(&stream_ref, range_spec, is_head, allow_accel)
+            .await
+        {
+            Ok(res) => res,
+            Err(BackendError::RangeNotSatisfiable) => {
+                let size = backend.file_meta(&stream_ref).await.ok().map(|m| m.file_size);
+                return backend_error_response(BackendError::RangeNotSatisfiable, size);
+            }
+            Err(err) => return backend_error_response(err, None),
+        };
+
+        let mut resp_headers = HeaderMap::new();
+        match opened {
+            StreamOpenResult::Accel {
+                meta,
+                range,
+                accel_path,
+            } => {
                 set_content_headers(
                     &mut resp_headers,
                     &meta.mime_type,
-                    full_len,
+                    range.len(),
                     is_partial.then_some((range, meta.file_size)),
                 );
-                let accel_path = format!("{X_ACCEL_CACHE_PREFIX}{key}");
                 if let Ok(val) = HeaderValue::from_str(&accel_path) {
                     resp_headers.insert("x-accel-redirect", val);
                     METRICS.x_accel_hits_total.fetch_add(1, Ordering::Relaxed);
                 }
                 return (status, resp_headers, "").into_response();
             }
+            StreamOpenResult::Head { meta, range } => {
+                let content_len = if meta.file_size == 0 { 0 } else { range.len() };
+                let head_status = if meta.file_size == 0 {
+                    StatusCode::OK
+                } else {
+                    status
+                };
+                set_content_headers(
+                    &mut resp_headers,
+                    &meta.mime_type,
+                    content_len,
+                    (is_partial && meta.file_size > 0).then_some((range, meta.file_size)),
+                );
+                if is_head {
+                    return (head_status, resp_headers).into_response();
+                }
+                return (head_status, resp_headers, "").into_response();
+            }
+            StreamOpenResult::Stream { meta, range, body } => {
+                set_content_headers(
+                    &mut resp_headers,
+                    &meta.mime_type,
+                    range.len(),
+                    is_partial.then_some((range, meta.file_size)),
+                );
+                resp_headers.insert(
+                    header::HeaderName::from_static("x-accel-buffering"),
+                    HeaderValue::from_static("no"),
+                );
+                let stream_body = Body::from_stream(GuardedByteStream {
+                    inner: body,
+                    _guard: active,
+                });
+                return (status, resp_headers, stream_body).into_response();
+            }
         }
-
-        if is_head {
-            set_content_headers(
-                &mut resp_headers,
-                &meta.mime_type,
-                full_len,
-                is_partial.then_some((range, meta.file_size)),
-            );
-            return (status, resp_headers).into_response();
-        }
-
-        if meta.file_size == 0 {
-            set_content_headers(&mut resp_headers, &meta.mime_type, 0, None);
-            return (StatusCode::OK, resp_headers, "").into_response();
-        }
-
-        // Bound direct in-memory reads to MAX_DIRECT_RANGE_BYTES (4 MiB) per HTTP response.
-        if range.len() > MAX_DIRECT_RANGE_BYTES {
-            range = ByteRange {
-                start: range.start,
-                end: range.start + MAX_DIRECT_RANGE_BYTES - 1,
-            };
-            status = StatusCode::PARTIAL_CONTENT;
-            is_partial = true;
-        }
-
-        let data = match backend.read_range(&stream_ref, range).await {
-            Ok(bytes) => bytes,
-            Err(err) => return backend_error_response(err, Some(meta.file_size)),
-        };
-
-        set_content_headers(
-            &mut resp_headers,
-            &meta.mime_type,
-            data.len() as u64,
-            is_partial.then_some((range, meta.file_size)),
-        );
-        return (status, resp_headers, data).into_response();
     }
 
     // Fallback lightweight readiness behavior when no StreamBackend is configured.
@@ -920,5 +942,80 @@ mod tests {
         );
         let body = to_bytes(resp_cached.into_body(), 1024).await.unwrap();
         assert!(body.is_empty());
+    }
+
+    #[tokio::test]
+    async fn streams_unclamped_over_4_mib_and_sets_no_buffering() {
+        let dir = make_temp_dir("unclamped_stream");
+        let stream_ref = StreamRef {
+            chat_id: -100333444555,
+            msg_id: 99,
+            quality_id: Some("1080p".to_string()),
+        };
+        let encoded = encode_stream_ref(&stream_ref).unwrap();
+        let total_size = 5 * 1024 * 1024 + 512;
+        let payload: Vec<u8> = (0..total_size).map(|i| (i % 253) as u8).collect();
+        std::fs::write(dir.join(&encoded), &payload).unwrap();
+
+        let app = build_router(AppState {
+            valid_tokens: vec!["tok".to_string()],
+            x_accel_enabled: false,
+            backend: Some(Arc::new(DiskCacheBackend::new(&dir))),
+            cache_dir: Some(dir.clone()),
+            ..Default::default()
+        });
+
+        let resp = app
+            .oneshot(
+                Request::get(format!("/dl-rs/tok/{encoded}/movie.mkv"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(header::CONTENT_LENGTH).unwrap(),
+            &total_size.to_string()
+        );
+        assert_eq!(resp.headers().get("x-accel-buffering").unwrap(), "no");
+        let body = to_bytes(resp.into_body(), total_size + 1024).await.unwrap();
+        assert_eq!(body.len(), total_size);
+        assert_eq!(body.as_ref(), payload.as_slice());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn internal_warm_returns_202_or_503() {
+        let no_backend = build_router(AppState::default());
+        let resp_503 = no_backend
+            .oneshot(
+                Request::post("/internal/warm")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"chat_id":-100123,"msg_id":7}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_503.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let with_backend = build_router(AppState {
+            backend: Some(Arc::new(MockBackend {
+                payload: vec![1, 2, 3],
+                cached: false,
+            })),
+            ..Default::default()
+        });
+        let resp_202 = with_backend
+            .oneshot(
+                Request::post("/internal/warm")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"chat_id":-100123,"msg_id":7,"quality_id":"q1"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_202.status(), StatusCode::ACCEPTED);
     }
 }

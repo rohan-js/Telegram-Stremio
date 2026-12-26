@@ -9,6 +9,7 @@
 
 use std::fmt;
 
+use crate::index::{downsample_entries, KeyframeEntry, SeekIndex, CONTAINER_MKV, MAX_SEEK_KEYFRAMES};
 use crate::mp4::{parse_dvc_config, DolbyVisionConfig, TRANSFER_HLG, TRANSFER_PQ_HDR10};
 
 /// Maximum tracks stored without heap allocation.
@@ -48,6 +49,10 @@ const ID_BLOCK_ADDITION_MAPPING: u64 = 0x41E4;
 const ID_BLOCK_ADD_ID_TYPE: u64 = 0x41E7;
 const ID_BLOCK_ADD_ID_EXTRA_DATA: u64 = 0x41ED;
 const ID_CUES: u64 = 0x1C53_BB6B;
+const ID_CUE_POINT: u64 = 0xBB;
+const ID_CUE_TIME: u64 = 0xB3;
+const ID_CUE_TRACK_POSITIONS: u64 = 0xB7;
+const ID_CUE_CLUSTER_POSITION: u64 = 0xF1;
 
 const BLOCK_ADD_TYPE_DVCC: u64 = 0x6476_6343; // "dvcC"
 const BLOCK_ADD_TYPE_DVVC: u64 = 0x6476_7643; // "dvvC"
@@ -132,6 +137,8 @@ pub struct MkvMetadata {
     pub duration_ms: Option<u64>,
     /// Relative offset of `Cues` within the Segment body (from `SeekHead` or direct scan).
     pub cues_offset: Option<u64>,
+    /// Absolute file offset where the Segment payload begins (right after Segment ID + size VINT).
+    pub segment_data_offset: Option<u64>,
     pub tracks: [MkvTrack; MAX_MKV_TRACKS],
     pub tracks_len: usize,
 }
@@ -145,6 +152,7 @@ impl Default for MkvMetadata {
             duration_ticks: None,
             duration_ms: None,
             cues_offset: None,
+            segment_data_offset: None,
             tracks: [MkvTrack::default(); MAX_MKV_TRACKS],
             tracks_len: 0,
         }
@@ -250,8 +258,8 @@ fn read_float(payload: &[u8]) -> Option<f64> {
     }
 }
 
-/// Read next EBML element header `(id, payload, next_pos)`.
-fn next_element<'a>(data: &'a [u8], pos: usize) -> Option<(u64, &'a [u8], usize)> {
+/// Read next EBML element header `(id, body_start, payload, next_pos)`.
+fn next_element_with_offset<'a>(data: &'a [u8], pos: usize) -> Option<(u64, usize, &'a [u8], usize)> {
     if pos >= data.len() {
         return None;
     }
@@ -264,7 +272,14 @@ fn next_element<'a>(data: &'a [u8], pos: usize) -> Option<(u64, &'a [u8], usize)
         Some(size) => body_start.saturating_add(size as usize).min(data.len()),
         None => data.len(),
     };
-    Some((id, &data[body_start..body_end], body_end))
+    Some((id, body_start, &data[body_start..body_end], body_end))
+}
+
+/// Read next EBML element header `(id, payload, next_pos)`.
+#[inline]
+fn next_element<'a>(data: &'a [u8], pos: usize) -> Option<(u64, &'a [u8], usize)> {
+    let (id, _, payload, next_pos) = next_element_with_offset(data, pos)?;
+    Some((id, payload, next_pos))
 }
 
 /// Parse an EBML/Matroska buffer without heap allocation.
@@ -273,13 +288,16 @@ pub fn parse_mkv(data: &[u8]) -> Result<MkvMetadata, MkvError> {
     let mut saw_ebml = false;
     let mut pos = 0usize;
 
-    while let Some((id, payload, next_pos)) = next_element(data, pos) {
+    while let Some((id, body_start, payload, next_pos)) = next_element_with_offset(data, pos) {
         match id {
             ID_EBML => {
                 saw_ebml = true;
                 parse_ebml_header(payload, &mut meta);
             }
             ID_SEGMENT => {
+                if meta.segment_data_offset.is_none() {
+                    meta.segment_data_offset = Some(body_start as u64);
+                }
                 parse_segment(payload, &mut meta);
             }
             _ => {}
@@ -495,6 +513,88 @@ fn parse_block_addition_mapping(data: &[u8], track: &mut MkvTrack) {
     }
 }
 
+/// Parse a Matroska `Cues` element (or the raw body inside `Cues`) into a [`SeekIndex`].
+///
+/// Converts each `CueTime * timestamp_scale_ns / 1_000_000` into `time_ms`,
+/// and `segment_data_offset + CueClusterPosition` into an absolute file byte offset.
+pub fn parse_mkv_cues(
+    data: &[u8],
+    timestamp_scale_ns: u64,
+    segment_data_offset: u64,
+    duration_ms: Option<u64>,
+    max_keyframes: usize,
+) -> Option<SeekIndex> {
+    if data.is_empty() || timestamp_scale_ns == 0 || max_keyframes == 0 {
+        return None;
+    }
+
+    let cues_body = match next_element(data, 0) {
+        Some((ID_CUES, payload, _)) => payload,
+        _ => data,
+    };
+
+    let mut entries = Vec::new();
+    let mut pos = 0usize;
+    while let Some((id, payload, next_pos)) = next_element(cues_body, pos) {
+        if id == ID_CUE_POINT {
+            let mut cue_time: Option<u64> = None;
+            let mut cluster_pos: Option<u64> = None;
+            let mut cp = 0usize;
+            while let Some((cid, cpayload, cnext)) = next_element(payload, cp) {
+                match cid {
+                    ID_CUE_TIME => cue_time = Some(read_uint(cpayload)),
+                    ID_CUE_TRACK_POSITIONS if cluster_pos.is_none() => {
+                        let mut tp = 0usize;
+                        while let Some((tid, tpayload, tnext)) = next_element(cpayload, tp) {
+                            if tid == ID_CUE_CLUSTER_POSITION {
+                                cluster_pos = Some(read_uint(tpayload));
+                                break;
+                            }
+                            if tnext <= tp {
+                                break;
+                            }
+                            tp = tnext;
+                        }
+                    }
+                    _ => {}
+                }
+                if cnext <= cp {
+                    break;
+                }
+                cp = cnext;
+            }
+            if let (Some(ct), Some(cpos)) = (cue_time, cluster_pos) {
+                let time_ms = ((ct as u128).saturating_mul(timestamp_scale_ns as u128)
+                    / 1_000_000u128)
+                    .min(u32::MAX as u128) as u32;
+                let offset = segment_data_offset.saturating_add(cpos);
+                entries.push(KeyframeEntry { time_ms, offset });
+            }
+        }
+        if next_pos <= pos {
+            break;
+        }
+        pos = next_pos;
+    }
+
+    if entries.is_empty() {
+        return None;
+    }
+
+    let dur = duration_ms.unwrap_or_else(|| {
+        entries
+            .iter()
+            .map(|e| e.time_ms as u64)
+            .max()
+            .unwrap_or(0)
+    });
+
+    let mut idx = SeekIndex::new(CONTAINER_MKV, dur, entries);
+    let cap = max_keyframes.min(MAX_SEEK_KEYFRAMES);
+    downsample_entries(&mut idx.entries, cap);
+    Some(idx)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -587,6 +687,12 @@ mod tests {
         assert_eq!(meta.timestamp_scale_ns, 1_000_000);
         assert_eq!(meta.duration_ms, Some(5401));
         assert_eq!(meta.cues_offset, Some(0x1234));
+        // Segment data starts right after EBML header + Segment ID (4B) + size VINT.
+        let seg_hdr_len = 4 + encode_size_vint(seg_payload.len()).len();
+        assert_eq!(
+            meta.segment_data_offset,
+            Some((ebml_hdr.len() + seg_hdr_len) as u64)
+        );
         assert!(meta.has_hdr10());
         assert!(!meta.has_hlg());
         assert_eq!(meta.tracks().len(), 1);
@@ -608,5 +714,45 @@ mod tests {
     fn rejects_non_ebml_input() {
         let err = parse_mkv(b"not an mkv file").unwrap_err();
         assert_eq!(err, MkvError::InvalidEbmlHeader);
+    }
+
+    fn build_cue_point(cue_time: u64, cluster_pos: u64) -> Vec<u8> {
+        let ct = ebml_elem(&[0xB3], &cue_time.to_be_bytes());
+        let cp = ebml_elem(&[0xF1], &cluster_pos.to_be_bytes());
+        let ctp = ebml_elem(&[0xB7], &cp);
+        let mut body = Vec::new();
+        body.extend_from_slice(&ct);
+        body.extend_from_slice(&ctp);
+        ebml_elem(&[0xBB], &body)
+    }
+
+    #[test]
+    fn parses_synthetic_mkv_cues_and_body() {
+        let mut cues_body = Vec::new();
+        cues_body.extend_from_slice(&build_cue_point(0, 0x1000));
+        cues_body.extend_from_slice(&build_cue_point(2500, 0x20_0000));
+        cues_body.extend_from_slice(&build_cue_point(5000, 0x45_0000));
+        let cues = ebml_elem(&[0x1C, 0x53, 0xBB, 0x6B], &cues_body);
+
+        // Wrapped Cues element with 2ms timestamp scale.
+        let idx = parse_mkv_cues(&cues, 2_000_000, 48, Some(10_000), 4096)
+            .expect("valid MKV Cues");
+        assert_eq!(idx.container, CONTAINER_MKV);
+        assert_eq!(idx.duration_ms, 10_000);
+        assert_eq!(idx.entries.len(), 3);
+        assert_eq!(idx.entries[0], KeyframeEntry { time_ms: 0, offset: 48 + 0x1000 });
+        assert_eq!(idx.entries[1], KeyframeEntry { time_ms: 5000, offset: 48 + 0x20_0000 });
+        assert_eq!(idx.entries[2], KeyframeEntry { time_ms: 10_000, offset: 48 + 0x45_0000 });
+
+        // Starting directly inside Cues body also works.
+        let idx_body = parse_mkv_cues(&cues_body, 1_000_000, 100, None, 2)
+            .expect("valid MKV Cues body");
+        assert_eq!(idx_body.entries.len(), 2);
+        assert_eq!(idx_body.duration_ms, 5000);
+        assert_eq!(idx_body.entries[0], KeyframeEntry { time_ms: 0, offset: 100 + 0x1000 });
+        assert_eq!(idx_body.entries[1], KeyframeEntry { time_ms: 5000, offset: 100 + 0x45_0000 });
+
+        // Roundtrip seek query.
+        assert_eq!(idx.time_to_byte(6000), Some(48 + 0x20_0000));
     }
 }
