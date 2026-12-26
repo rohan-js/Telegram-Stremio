@@ -25,8 +25,10 @@ use tokio::sync::RwLock;
 const MTPROTO_OFFSET_ALIGN: u64 = 4096;
 /// Maximum chunk size per `upload.getFile` invocation (512 KiB).
 const MTPROTO_MAX_CHUNK_BYTES: u64 = 512 * 1024;
-/// `upload.getFile` chunks must not cross a 1 MiB boundary.
-const MTPROTO_BOUNDARY_BYTES: u64 = 1024 * 1024;
+/// Maximum concurrent `upload.getFile` calls per range fetch (8 × 512 KiB = 4 MiB).
+const MTPROTO_PARALLEL_CHUNKS: usize = 8;
+/// Cap on in-memory aligned 512 KiB chunk cache (32 × 512 KiB = 16 MiB max RSS impact).
+const MAX_CACHED_CHUNKS: usize = 32;
 /// Default localhost-only Python file-reference broker endpoint.
 const DEFAULT_FILE_REF_BROKER_URL: &str = "http://127.0.0.1:8000/internal/file-ref";
 /// Request timeout for loopback broker calls.
@@ -54,6 +56,9 @@ impl CachedDocument {
     }
 }
 
+/// `upload.getFile` chunks must not cross a 1 MiB boundary.
+const MTPROTO_BOUNDARY_BYTES: u64 = 1024 * 1024;
+
 /// Live Telegram MTProto streaming backend with disk-cache fast path.
 pub struct LiveMtprotoBackend {
     disk: DiskCacheBackend,
@@ -67,6 +72,7 @@ pub struct LiveMtprotoBackend {
     rr_cursor: AtomicUsize,
     doc_cache: Arc<RwLock<HashMap<(i64, i64), CachedDocument>>>,
     authed_dcs: Arc<RwLock<HashSet<i32>>>,
+    chunk_cache: Arc<RwLock<HashMap<(i64, i64, u64), Bytes>>>,
 }
 
 impl LiveMtprotoBackend {
@@ -101,6 +107,7 @@ impl LiveMtprotoBackend {
             rr_cursor: AtomicUsize::new(0),
             doc_cache: Arc::new(RwLock::new(HashMap::new())),
             authed_dcs: Arc::new(RwLock::new(HashSet::new())),
+            chunk_cache: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -468,65 +475,147 @@ impl LiveMtprotoBackend {
 
         let total_len = usize::try_from(range.end - range.start + 1)
             .map_err(|_| BackendError::RangeNotSatisfiable)?;
-        let mut out = Vec::with_capacity(total_len);
         let client = self.pick_client().await?;
-        let mut file_ref_refreshed = false;
+        let dc_opt = doc.dc_id.map(i32::from).filter(|dc| (1..=5).contains(dc));
+        if let Some(dc_id) = dc_opt {
+            if let Err(err) = self.ensure_dc_auth(&client, dc_id).await {
+                tracing::warn!(dc_id, error = %err, "ensure_dc_auth returned error; continuing");
+            }
+        }
 
+        // Plan aligned 512 KiB chunks covering [range.start, range.end].
+        struct ChunkPlan {
+            idx: usize,
+            aligned_offset: u64,
+            chunk_limit: u64,
+            slice_start: usize,
+            slice_len: usize,
+        }
+        let mut plans: Vec<ChunkPlan> = Vec::new();
         let mut cursor = range.start;
         while cursor <= range.end {
             let aligned_offset = (cursor / MTPROTO_OFFSET_ALIGN) * MTPROTO_OFFSET_ALIGN;
             let bytes_until_mib = MTPROTO_BOUNDARY_BYTES - (aligned_offset % MTPROTO_BOUNDARY_BYTES);
             let chunk_limit = MTPROTO_MAX_CHUNK_BYTES.min(bytes_until_mib);
-            let offset_i64 =
-                i64::try_from(aligned_offset).map_err(|_| BackendError::RangeNotSatisfiable)?;
-            let limit_i32 =
-                i32::try_from(chunk_limit).map_err(|_| BackendError::RangeNotSatisfiable)?;
-
-            let make_req = |d: &CachedDocument| tl::functions::upload::GetFile {
-                precise: true,
-                cdn_supported: false,
-                location: tl::enums::InputFileLocation::InputDocumentFileLocation(
-                    tl::types::InputDocumentFileLocation {
-                        id: d.id,
-                        access_hash: d.access_hash,
-                        file_reference: d.file_reference.clone(),
-                        thumb_size: String::new(),
-                    },
-                ),
-                offset: offset_i64,
-                limit: limit_i32,
-            };
-
-            let dc_opt = doc.dc_id.map(i32::from).filter(|dc| (1..=5).contains(dc));
-            if let Some(dc_id) = dc_opt {
-                if let Err(err) = self.ensure_dc_auth(&client, dc_id).await {
-                    tracing::warn!(dc_id, error = %err, "ensure_dc_auth returned error; continuing");
-                }
+            let slice_start = usize::try_from(cursor - aligned_offset)
+                .map_err(|_| BackendError::RangeNotSatisfiable)?;
+            let max_in_chunk = usize::try_from(chunk_limit)
+                .map_err(|_| BackendError::RangeNotSatisfiable)?
+                .saturating_sub(slice_start);
+            let remaining = usize::try_from(range.end - cursor + 1)
+                .map_err(|_| BackendError::RangeNotSatisfiable)?;
+            let slice_len = remaining.min(max_in_chunk);
+            if slice_len == 0 {
+                return Err(BackendError::Upstream("zero-length chunk plan".to_string()));
             }
-            let invoke_chunk = |d: &CachedDocument| {
-                let c = client.clone();
-                let req = make_req(d);
-                let dc = d.dc_id.map(i32::from);
-                async move {
-                    match dc {
-                        Some(dc_id) if (1..=5).contains(&dc_id) => {
-                            c.invoke_in_dc(dc_id, &req).await
-                        }
-                        _ => c.invoke(&req).await,
+            plans.push(ChunkPlan {
+                idx: plans.len(),
+                aligned_offset,
+                chunk_limit,
+                slice_start,
+                slice_len,
+            });
+            cursor += slice_len as u64;
+        }
+
+        // Pre-fill any chunks already warm in the bounded RAM chunk cache.
+        let mut results: Vec<Option<Bytes>> = vec![None; plans.len()];
+        let mut missing: Vec<usize> = Vec::new();
+        {
+            let guard = self.chunk_cache.read().await;
+            for p in &plans {
+                let key = (stream_ref.chat_id, stream_ref.msg_id, p.aligned_offset);
+                if let Some(cached) = guard.get(&key) {
+                    if cached.len() >= p.slice_start + p.slice_len {
+                        results[p.idx] = Some(cached.clone());
+                        continue;
                     }
                 }
-            };
+                missing.push(p.idx);
+            }
+        }
 
-            let resp = match invoke_chunk(&doc).await {
-                Ok(r) => r,
-                Err(e) if !file_ref_refreshed && e.to_string().contains("FILE_REFERENCE_EXPIRED") => {
+        // Fetch missing chunks in parallel (bounded to MTPROTO_PARALLEL_CHUNKS).
+        if !missing.is_empty() {
+            let mut batch_start = 0usize;
+            let mut refreshed_once = false;
+            while batch_start < missing.len() {
+                let batch_end = (batch_start + MTPROTO_PARALLEL_CHUNKS).min(missing.len());
+                let batch_indices = &missing[batch_start..batch_end];
+                let mut set = tokio::task::JoinSet::new();
+                for &pidx in batch_indices {
+                    let p = &plans[pidx];
+                    let c = client.clone();
+                    let d = doc.clone();
+                    let offset_i64 = i64::try_from(p.aligned_offset)
+                        .map_err(|_| BackendError::RangeNotSatisfiable)?;
+                    let limit_i32 = i32::try_from(p.chunk_limit)
+                        .map_err(|_| BackendError::RangeNotSatisfiable)?;
+                    let dc = d.dc_id.map(i32::from).filter(|x| (1..=5).contains(x));
+                    let aligned = p.aligned_offset;
+                    set.spawn(async move {
+                        let req = tl::functions::upload::GetFile {
+                            precise: true,
+                            cdn_supported: false,
+                            location: tl::enums::InputFileLocation::InputDocumentFileLocation(
+                                tl::types::InputDocumentFileLocation {
+                                    id: d.id,
+                                    access_hash: d.access_hash,
+                                    file_reference: d.file_reference,
+                                    thumb_size: String::new(),
+                                },
+                            ),
+                            offset: offset_i64,
+                            limit: limit_i32,
+                        };
+                        let resp = match dc {
+                            Some(dc_id) => c.invoke_in_dc(dc_id, &req).await,
+                            None => c.invoke(&req).await,
+                        };
+                        (pidx, aligned, resp)
+                    });
+                }
+
+                let mut need_refresh = false;
+                let mut first_err: Option<String> = None;
+                while let Some(joined) = set.join_next().await {
+                    let (pidx, aligned, resp) = joined
+                        .map_err(|e| BackendError::Upstream(format!("chunk task panicked: {e}")))?;
+                    match resp {
+                        Ok(tl::enums::upload::File::File(file)) => {
+                            let b = Bytes::from(file.bytes);
+                            results[pidx] = Some(b.clone());
+                            let mut guard = self.chunk_cache.write().await;
+                            if guard.len() >= MAX_CACHED_CHUNKS {
+                                if let Some(evict_key) = guard.keys().next().copied() {
+                                    guard.remove(&evict_key);
+                                }
+                            }
+                            guard.insert((stream_ref.chat_id, stream_ref.msg_id, aligned), b);
+                        }
+                        Ok(tl::enums::upload::File::CdnRedirect(_)) => {
+                            first_err.get_or_insert_with(|| {
+                                "telegram CDN redirect unsupported".to_string()
+                            });
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            if !refreshed_once && msg.contains("FILE_REFERENCE_EXPIRED") {
+                                need_refresh = true;
+                            } else {
+                                first_err.get_or_insert_with(|| format!("upload.getFile failed: {msg}"));
+                            }
+                        }
+                    }
+                }
+
+                if need_refresh && !refreshed_once {
                     tracing::info!(
                         chat_id = stream_ref.chat_id,
                         msg_id = stream_ref.msg_id,
-                        offset = aligned_offset,
-                        "FILE_REFERENCE_EXPIRED; refreshing from loopback broker and retrying chunk once"
+                        "FILE_REFERENCE_EXPIRED in parallel batch; refreshing from broker and retrying batch"
                     );
-                    file_ref_refreshed = true;
+                    refreshed_once = true;
                     let fresh = self
                         .fetch_from_broker(stream_ref.chat_id, stream_ref.msg_id, true)
                         .await?;
@@ -535,40 +624,29 @@ impl LiveMtprotoBackend {
                         .await
                         .insert((stream_ref.chat_id, stream_ref.msg_id), fresh.clone());
                     doc = fresh;
-                    invoke_chunk(&doc).await.map_err(|retry_err| {
-                        BackendError::Upstream(format!(
-                            "upload.getFile failed after file_reference refresh: {retry_err}"
-                        ))
-                    })?
+                    continue;
                 }
-                Err(e) => {
-                    return Err(BackendError::Upstream(format!("upload.getFile failed: {e}")));
+                if let Some(err) = first_err {
+                    return Err(BackendError::Upstream(err));
                 }
-            };
+                batch_start = batch_end;
+            }
+        }
 
-            let chunk = match resp {
-                tl::enums::upload::File::File(file) => file.bytes,
-                tl::enums::upload::File::CdnRedirect(_) => {
-                    return Err(BackendError::Upstream(
-                        "telegram CDN redirect unsupported".to_string(),
-                    ));
-                }
-            };
-
-            let slice_start = usize::try_from(cursor - aligned_offset)
-                .map_err(|_| BackendError::RangeNotSatisfiable)?;
-            if chunk.len() <= slice_start {
+        // Assemble exact requested byte range in order.
+        let mut out = Vec::with_capacity(total_len);
+        for p in &plans {
+            let chunk = results[p.idx]
+                .as_ref()
+                .ok_or_else(|| BackendError::Upstream("missing chunk after parallel fetch".to_string()))?;
+            if chunk.len() <= p.slice_start {
                 return Err(BackendError::Upstream(
                     "short read from telegram upload.getFile".to_string(),
                 ));
             }
-            let remaining = usize::try_from(range.end - cursor + 1)
-                .map_err(|_| BackendError::RangeNotSatisfiable)?;
-            let slice_end = (slice_start + remaining).min(chunk.len());
-            out.extend_from_slice(&chunk[slice_start..slice_end]);
-            cursor += (slice_end - slice_start) as u64;
-
-            if (chunk.len() as u64) < chunk_limit && cursor <= range.end {
+            let end = (p.slice_start + p.slice_len).min(chunk.len());
+            out.extend_from_slice(&chunk[p.slice_start..end]);
+            if end - p.slice_start < p.slice_len && p.idx + 1 < plans.len() {
                 return Err(BackendError::Upstream(
                     "unexpected EOF from telegram upload.getFile".to_string(),
                 ));
