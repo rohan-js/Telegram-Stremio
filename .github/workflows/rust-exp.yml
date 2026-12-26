@@ -97,3 +97,16 @@ jobs:
 
       - name: Check tgstream-torrent --features live-torrent
         run: cargo check -p tgstream-torrent --features live-torrent
+
+      - name: Build Zen 1 release tgstream (--features live-mtproto)
+        env:
+          RUSTFLAGS: "-C target-cpu=znver1 -C target-feature=-vaes,-vpclmulqdq,-avx512f,-avx512bw,-avx512dq,-avx512vl"
+        run: cargo build --release -p tgstream --features live-mtproto
+
+      - name: Upload live-mtproto release binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: tgstream-live-linux-x86_64
+          path: tgstream/target/release/tgstream
+          if-no-files-found: error
+          retention-days: 7
