@@ -34,7 +34,7 @@ pub fn open_lane_tcp_socket(lane: EgressLane, remote: SocketAddr) -> io::Result<
         Domain::IPV6
     };
     let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
-    socket.set_nodelay(true)?;
+    socket.set_tcp_nodelay(true)?;
     socket.set_nonblocking(true)?;
 
     #[cfg(target_os = "linux")]
