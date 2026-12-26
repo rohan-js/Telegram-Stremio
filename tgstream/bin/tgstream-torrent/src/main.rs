@@ -1,3 +1,5 @@
+#[cfg(feature = "live-torrent")]
+mod engine;
 mod ipc;
 mod magnet;
 mod peer_filter;
@@ -15,6 +17,8 @@ use crate::ipc::{
 
 pub const DEFAULT_IPC_SOCKET: &str = "/run/tgstream-torrent/ipc.sock";
 pub const DEFAULT_IDLE_EXIT_SECS: u64 = 60;
+#[cfg(feature = "live-torrent")]
+pub const DEFAULT_DOWNLOAD_DIR: &str = "/mnt/stremio-downloads/torrents/rs-exp";
 
 #[derive(Debug, Parser)]
 #[command(name = "tgstream-torrent", version, about = "On-demand isolated torrent IPC worker")]
@@ -26,6 +30,11 @@ struct Cli {
     /// Exit cleanly after this many seconds without IPC traffic.
     #[arg(long, env = "TGSTREAM_TORRENT_IDLE_EXIT_SECS", default_value_t = DEFAULT_IDLE_EXIT_SECS)]
     idle_exit_secs: u64,
+
+    /// Download directory used when compiled with the `live-torrent` feature.
+    #[cfg(feature = "live-torrent")]
+    #[arg(long, env = "TGSTREAM_TORRENT_DOWNLOAD_DIR", default_value = DEFAULT_DOWNLOAD_DIR)]
+    download_dir: PathBuf,
 }
 
 fn main() -> Result<()> {
@@ -73,6 +82,11 @@ async fn run_worker(cli: Cli) -> Result<()> {
 
     let idle_timeout = Duration::from_secs(cli.idle_exit_secs.max(1));
     let mut window = PieceWindowController::new(2 * 1024 * 1024, MAX_READAHEAD_BYTES);
+    #[cfg(feature = "live-torrent")]
+    tracing::info!(
+        download_dir = %cli.download_dir.display(),
+        "live-torrent feature enabled"
+    );
     tracing::info!(
         socket = %cli.socket.display(),
         idle_exit_secs = cli.idle_exit_secs,
