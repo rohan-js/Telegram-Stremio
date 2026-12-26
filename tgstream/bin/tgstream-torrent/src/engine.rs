@@ -13,7 +13,7 @@ use std::sync::{Arc, RwLock};
 
 use anyhow::{Context, Result, anyhow};
 use librqbit::api::TorrentIdOrHash;
-use librqbit::{AddTorrent, ManagedTorrentHandle, Session};
+use librqbit::{AddTorrent, ManagedTorrent, Session};
 
 use crate::magnet::{MagnetInfo, parse_magnet};
 
@@ -38,7 +38,7 @@ pub struct TorrentStatsSnapshot {
 /// keyed by lowercase 40-char hex infohash.
 pub struct TorrentEngine {
     session: Arc<Session>,
-    handles: RwLock<HashMap<String, ManagedTorrentHandle>>,
+    handles: RwLock<HashMap<String, Arc<ManagedTorrent>>>,
 }
 
 impl TorrentEngine {
