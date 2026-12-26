@@ -139,7 +139,14 @@ async fn serve_unix(unix_socket: PathBuf) -> Result<()> {
     std::fs::set_permissions(&unix_socket, perms)
         .with_context(|| format!("failed to chmod unix socket {}", unix_socket.display()))?;
 
-    let app = control_plane::build_router();
+    let mut state = control_plane::AppState::default();
+    if let Ok(tok) = std::env::var("DEFAULT_ADDON_TOKEN") {
+        let trimmed = tok.trim();
+        if !trimmed.is_empty() {
+            state.valid_tokens.push(trimmed.to_string());
+        }
+    }
+    let app = control_plane::build_router(state);
     tracing::info!(
         socket = %unix_socket.display(),
         fwmark = %format!("0x{WG_WARP_FWMARK:04x}"),
