@@ -464,7 +464,20 @@ impl LiveMtprotoBackend {
                 limit: limit_i32,
             };
 
-            let resp = match client.invoke(&make_req(&doc)).await {
+            let invoke_chunk = |d: &CachedDocument| {
+                let req = make_req(d);
+                let dc = d.dc_id.map(i32::from);
+                async move {
+                    match dc {
+                        Some(dc_id) if (1..=5).contains(&dc_id) => {
+                            client.invoke_in_dc(dc_id, &req).await
+                        }
+                        _ => client.invoke(&req).await,
+                    }
+                }
+            };
+
+            let resp = match invoke_chunk(&doc).await {
                 Ok(r) => r,
                 Err(e) if !file_ref_refreshed && e.to_string().contains("FILE_REFERENCE_EXPIRED") => {
                     tracing::info!(
@@ -482,7 +495,7 @@ impl LiveMtprotoBackend {
                         .await
                         .insert((stream_ref.chat_id, stream_ref.msg_id), fresh.clone());
                     doc = fresh;
-                    client.invoke(&make_req(&doc)).await.map_err(|retry_err| {
+                    invoke_chunk(&doc).await.map_err(|retry_err| {
                         BackendError::Upstream(format!(
                             "upload.getFile failed after file_reference refresh: {retry_err}"
                         ))
