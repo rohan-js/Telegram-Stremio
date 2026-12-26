@@ -125,13 +125,14 @@ impl DiskCacheBackend {
     }
 
     fn resolve_stream_path(&self, stream_ref: &StreamRef) -> Option<PathBuf> {
-        if let Ok(encoded) = encode_stream_ref(stream_ref) {
-            if let Some(p) = self.resolve_key_path(&encoded) {
-                return Some(p);
-            }
+        let canonical_key = format!("{}_{}", stream_ref.chat_id, stream_ref.msg_id);
+        if let Some(p) = self.resolve_key_path(&canonical_key) {
+            return Some(p);
         }
-        let fallback_key = format!("{}_{}", stream_ref.chat_id, stream_ref.msg_id);
-        self.resolve_key_path(&fallback_key)
+        if let Ok(encoded) = encode_stream_ref(stream_ref) {
+            return self.resolve_key_path(&encoded);
+        }
+        None
     }
 }
 

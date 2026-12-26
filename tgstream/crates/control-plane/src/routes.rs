@@ -404,20 +404,29 @@ async fn handle_dl(
         if is_rs
             && state.x_accel_enabled
             && meta.file_size > 0
-            && backend.is_range_cached_on_disk(&id, range)
         {
-            set_content_headers(
-                &mut resp_headers,
-                &meta.mime_type,
-                full_len,
-                is_partial.then_some((range, meta.file_size)),
-            );
-            let accel_path = format!("{X_ACCEL_CACHE_PREFIX}{id}");
-            if let Ok(val) = HeaderValue::from_str(&accel_path) {
-                resp_headers.insert("x-accel-redirect", val);
-                METRICS.x_accel_hits_total.fetch_add(1, Ordering::Relaxed);
+            let canonical_key = format!("{}_{}", stream_ref.chat_id, stream_ref.msg_id);
+            let accel_key = if backend.is_range_cached_on_disk(&canonical_key, range) {
+                Some(canonical_key)
+            } else if backend.is_range_cached_on_disk(&id, range) {
+                Some(id.clone())
+            } else {
+                None
+            };
+            if let Some(key) = accel_key {
+                set_content_headers(
+                    &mut resp_headers,
+                    &meta.mime_type,
+                    full_len,
+                    is_partial.then_some((range, meta.file_size)),
+                );
+                let accel_path = format!("{X_ACCEL_CACHE_PREFIX}{key}");
+                if let Ok(val) = HeaderValue::from_str(&accel_path) {
+                    resp_headers.insert("x-accel-redirect", val);
+                    METRICS.x_accel_hits_total.fetch_add(1, Ordering::Relaxed);
+                }
+                return (status, resp_headers, "").into_response();
             }
-            return (status, resp_headers, "").into_response();
         }
 
         if is_head {
@@ -903,7 +912,7 @@ mod tests {
         assert_eq!(resp_cached.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(
             resp_cached.headers().get("x-accel-redirect").unwrap(),
-            &format!("/_cache_rs/{encoded}")
+            &format!("/_cache_rs/{}_{}", stream_ref.chat_id, stream_ref.msg_id)
         );
         assert_eq!(
             resp_cached.headers().get(header::CONTENT_LENGTH).unwrap(),
