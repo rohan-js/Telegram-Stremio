@@ -290,9 +290,11 @@ async fn serve_unix(
     }
     state.cache_dir = Some(cache_dir.clone());
     #[cfg(feature = "live-mtproto")]
-    {
+    let live_backend: Option<std::sync::Arc<live_mtproto::LiveMtprotoBackend>> = {
         if let Some(live) = live_mtproto::LiveMtprotoBackend::from_env(cache_dir.clone()) {
-            state.backend = Some(std::sync::Arc::new(live));
+            let live = std::sync::Arc::new(live);
+            state.backend = Some(std::sync::Arc::clone(&live) as std::sync::Arc<dyn control_plane::StreamBackend>);
+            Some(live)
         } else {
             tracing::info!(
                 "live-mtproto feature enabled but API_ID/API_HASH/MULTI_TOKEN* incomplete; falling back to DiskCacheBackend"
@@ -300,8 +302,9 @@ async fn serve_unix(
             state.backend = Some(std::sync::Arc::new(control_plane::DiskCacheBackend::new(
                 cache_dir.clone(),
             )));
+            None
         }
-    }
+    };
     #[cfg(not(feature = "live-mtproto"))]
     {
         state.backend = Some(std::sync::Arc::new(control_plane::DiskCacheBackend::new(
@@ -332,6 +335,14 @@ async fn serve_unix(
         "tgstream runtime paths and bot lanes inspected"
     );
 
+    #[cfg(feature = "live-mtproto")]
+    if let Some(ref live) = live_backend {
+        let w = std::sync::Arc::clone(live);
+        tokio::spawn(async move {
+            w.warm_pool().await;
+        });
+    }
+
     let app = control_plane::build_router(state);
     tracing::info!(
         socket = %unix_socket.display(),
@@ -343,6 +354,11 @@ async fn serve_unix(
         .with_graceful_shutdown(shutdown_signal())
         .await
         .context("axum unix server failed")?;
+
+    #[cfg(feature = "live-mtproto")]
+    if let Some(live) = live_backend {
+        live.flush_bitsets().await;
+    }
 
     let _ = tokio::fs::remove_file(&unix_socket).await;
     tracing::info!("tgstream shutdown complete");

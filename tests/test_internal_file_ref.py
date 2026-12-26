@@ -64,6 +64,7 @@ class InternalFileRefTests(unittest.TestCase):
         expected = {
             "chat_id": -1001234567890,
             "msg_id": 123,
+            "client_idx": 0,
             "media_id": 123456,
             "access_hash": 789012,
             "file_reference_b64": base64.b64encode(b"\x01\x02\x03\x04").decode("ascii"),
@@ -128,6 +129,42 @@ class InternalFileRefTests(unittest.TestCase):
             with TestClient(app, client=("127.0.0.1", 50000)) as client:
                 resp = client.get("/internal/file-ref?chat_id=-1001234567890&msg_id=123")
         self.assertEqual(resp.status_code, 503)
+
+    def test_client_idx_selects_matching_streamer(self):
+        fake_file_id = _make_fake_file_id()
+        fake_streamer = SimpleNamespace(
+            client=object(),
+            client_index=1,
+            _file_id_cache={},
+            get_file_properties=AsyncMock(return_value=fake_file_id),
+        )
+        app = _make_app()
+        with (
+            patch.dict(stream_routes.multi_clients, {0: object(), 1: object()}, clear=True),
+            patch.object(stream_routes, "get_streamer", return_value=fake_streamer) as mock_get_streamer,
+        ):
+            with TestClient(app, client=("127.0.0.1", 50000)) as client:
+                resp = client.get("/internal/file-ref?chat_id=-1001234567890&msg_id=123&client_idx=1")
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()["client_idx"], 1)
+        mock_get_streamer.assert_called_once_with(1)
+        fake_streamer.get_file_properties.assert_awaited_once_with(
+            chat_id=-1001234567890, message_id=123
+        )
+
+    def test_invalid_client_idx_returns_404(self):
+        app = _make_app()
+        with (
+            patch.dict(stream_routes.multi_clients, {0: object()}, clear=True),
+            patch.object(stream_routes, "get_streamer") as mock_get_streamer,
+        ):
+            with TestClient(app, client=("127.0.0.1", 50000)) as client:
+                resp = client.get("/internal/file-ref?chat_id=-1001234567890&msg_id=123&client_idx=99")
+
+        self.assertEqual(resp.status_code, 404)
+        self.assertEqual(resp.json(), {"detail": "client_idx 99 not available"})
+        mock_get_streamer.assert_not_called()
 
 
 if __name__ == "__main__":

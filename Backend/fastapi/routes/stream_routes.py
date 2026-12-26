@@ -1224,6 +1224,7 @@ async def get_internal_file_ref(
     request: Request,
     chat_id: int,
     msg_id: int,
+    client_idx: int = 0,
     force_refresh: bool = False,
 ):
     if not _is_internal_file_ref_allowed(request):
@@ -1231,13 +1232,23 @@ async def get_internal_file_ref(
 
     c_id = int(chat_id)
     m_id = int(msg_id)
+    requested_idx = int(client_idx)
 
     streamer = None
+    resolved_idx = requested_idx
     try:
-        if 0 in multi_clients:
-            streamer = get_streamer(0)
-        elif StreamBot is not None:
-            streamer = ByteStreamer._instances.get(0) or ByteStreamer(StreamBot, 0)
+        if requested_idx in multi_clients:
+            streamer = get_streamer(requested_idx)
+            resolved_idx = requested_idx
+        elif requested_idx == 0:
+            if StreamBot is not None:
+                streamer = ByteStreamer._instances.get(0) or ByteStreamer(StreamBot, 0)
+                resolved_idx = 0
+        else:
+            return JSONResponse(
+                {"detail": f"client_idx {requested_idx} not available"},
+                status_code=404,
+            )
     except HTTPException:
         raise
     except Exception:
@@ -1259,7 +1270,7 @@ async def get_internal_file_ref(
                 raise FIleNotFound("Message not found")
             if cache is not None:
                 cache[(c_id, m_id)] = file_id
-            _save_persisted_file_ref(getattr(streamer, "client_index", 0), c_id, m_id, file_id)
+            _save_persisted_file_ref(resolved_idx, c_id, m_id, file_id)
         else:
             file_id = await asyncio.wait_for(
                 streamer.get_file_properties(chat_id=c_id, message_id=m_id),
@@ -1283,6 +1294,7 @@ async def get_internal_file_ref(
         {
             "chat_id": c_id,
             "msg_id": m_id,
+            "client_idx": resolved_idx,
             "media_id": int(getattr(file_id, "media_id", 0) or 0),
             "access_hash": int(getattr(file_id, "access_hash", 0) or 0),
             "file_reference_b64": base64.b64encode(ref_bytes).decode("ascii"),
