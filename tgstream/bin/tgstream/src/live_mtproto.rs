@@ -113,11 +113,22 @@ impl LiveMtprotoBackend {
         if api_hash.is_empty() {
             return None;
         }
+        let mut bot_tokens: Vec<String> = Vec::new();
+        if let Ok(primary) = std::env::var("BOT_TOKEN") {
+            let trimmed = primary.trim();
+            if !trimmed.is_empty() {
+                bot_tokens.push(trimmed.to_string());
+            }
+        }
         let bots = mtproto_core::parse_multi_tokens_from_std_env();
-        if bots.is_empty() {
+        for b in bots {
+            if !bot_tokens.iter().any(|t| t == &b.token) {
+                bot_tokens.push(b.token);
+            }
+        }
+        if bot_tokens.is_empty() {
             return None;
         }
-        let bot_tokens: Vec<String> = bots.into_iter().map(|b| b.token).collect();
         let backend = Self::new(cache_dir, api_id, api_hash, bot_tokens);
         tracing::info!(
             bot_clients = backend.bot_tokens.len(),
@@ -198,8 +209,9 @@ impl LiveMtprotoBackend {
 
     async fn pick_client(&self) -> Result<Client, BackendError> {
         let clients = self.ensure_clients().await?;
-        let idx = self.rr_cursor.fetch_add(1, Ordering::Relaxed) % clients.len();
-        Ok(clients[idx].clone())
+        let _ = self.rr_cursor.fetch_add(1, Ordering::Relaxed);
+        // Primary client (index 0 = BOT_TOKEN) matches Python's StreamBot file_reference scope.
+        Ok(clients[0].clone())
     }
 
     fn channel_id_from_chat_id(chat_id: i64) -> Option<i64> {
