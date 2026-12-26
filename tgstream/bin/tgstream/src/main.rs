@@ -351,7 +351,7 @@ async fn check_health(unix_socket: PathBuf) -> Result<()> {
         .with_context(|| format!("failed to connect to {}", unix_socket.display()))?;
 
     stream
-        .write_all(b"GET /dl-rs/healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         .await
         .context("failed to write health request")?;
 
