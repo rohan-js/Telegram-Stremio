@@ -1606,8 +1606,7 @@ impl Inner {
         }
 
         let Some(permit) = HedgePermit::try_acquire(&self.active_hedges) else {
-            return primary
-                .0
+            return (&mut primary.0)
                 .await
                 .map_err(|e| BackendError::Upstream(format!("chunk fetch task panicked: {e}")))?;
         };
@@ -1616,8 +1615,7 @@ impl Inner {
             .await
         else {
             drop(permit);
-            return primary
-                .0
+            return (&mut primary.0)
                 .await
                 .map_err(|e| BackendError::Upstream(format!("chunk fetch task panicked: {e}")))?;
         };
@@ -1662,15 +1660,13 @@ impl Inner {
                             error = %primary_err,
                             "primary chunk fetch failed after hedge started; awaiting hedge"
                         );
-                        hedge
-                            .0
+                        (&mut hedge.0)
                             .await
                             .map_err(|e| BackendError::Upstream(format!("hedge chunk task panicked: {e}")))?
                             .or(Err(primary_err))
                     }
                     Err(join_err) => {
-                        hedge
-                            .0
+                        (&mut hedge.0)
                             .await
                             .map_err(|_| BackendError::Upstream(format!("chunk fetch task panicked: {join_err}")))?
                     }
@@ -1686,14 +1682,12 @@ impl Inner {
                             error = %hedge_err,
                             "hedge chunk fetch failed; awaiting primary"
                         );
-                        primary
-                            .0
+                        (&mut primary.0)
                             .await
                             .map_err(|e| BackendError::Upstream(format!("chunk fetch task panicked: {e}")))?
                     }
                     Err(_) => {
-                        primary
-                            .0
+                        (&mut primary.0)
                             .await
                             .map_err(|e| BackendError::Upstream(format!("chunk fetch task panicked: {e}")))?
                     }
