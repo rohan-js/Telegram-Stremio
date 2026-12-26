@@ -190,6 +190,49 @@ impl LiveMtprotoBackend {
         raw.parse::<i64>().ok()
     }
 
+    fn load_from_file_refs_json(chat_id: i64, msg_id: i64) -> Option<CachedDocument> {
+        use base64::Engine as _;
+
+        let path = std::env::var("TGSTREAM_FILE_REFS_PATH")
+            .unwrap_or_else(|_| "/mnt/stremio-downloads/cache/file_refs.json".to_string());
+        let raw = std::fs::read_to_string(&path).ok()?;
+        let map: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        let obj = map.as_object()?;
+        let suffix = format!(":{chat_id}:{msg_id}");
+        let entry = obj
+            .get(&format!("0:{chat_id}:{msg_id}"))
+            .or_else(|| obj.iter().find(|(k, _)| k.ends_with(&suffix)).map(|(_, v)| v))?;
+
+        let id = entry.get("media_id")?.as_i64()?;
+        let access_hash = entry.get("access_hash")?.as_i64()?;
+        let dc_id = entry.get("dc_id").and_then(|v| v.as_u64()).and_then(|v| u8::try_from(v).ok());
+        let file_size = entry.get("file_size").and_then(|v| v.as_u64()).unwrap_or(0);
+        let mime_type = entry
+            .get("mime_type")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("video/x-matroska")
+            .to_string();
+        let file_name = entry
+            .get("file_name")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let ref_b64 = entry.get("file_reference_b64")?.as_str()?;
+        let file_reference = base64::engine::general_purpose::STANDARD
+            .decode(ref_b64)
+            .ok()?;
+
+        Some(CachedDocument {
+            file_size,
+            mime_type,
+            file_name,
+            dc_id,
+            id,
+            access_hash,
+            file_reference,
+        })
+    }
+
     async fn resolve_document(&self, stream_ref: &StreamRef) -> Result<CachedDocument, BackendError> {
         let key = (stream_ref.chat_id, stream_ref.msg_id);
         {
@@ -197,6 +240,18 @@ impl LiveMtprotoBackend {
             if let Some(doc) = guard.get(&key) {
                 return Ok(doc.clone());
             }
+        }
+
+        if let Some(doc) = Self::load_from_file_refs_json(stream_ref.chat_id, stream_ref.msg_id) {
+            tracing::info!(
+                chat_id = stream_ref.chat_id,
+                msg_id = stream_ref.msg_id,
+                file_size = doc.file_size,
+                dc_id = ?doc.dc_id,
+                "resolved document from read-only file_refs.json (skipped channels.getMessages)"
+            );
+            self.doc_cache.write().await.insert(key, doc.clone());
+            return Ok(doc);
         }
 
         let channel_id = Self::channel_id_from_chat_id(stream_ref.chat_id)

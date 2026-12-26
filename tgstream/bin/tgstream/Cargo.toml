@@ -10,11 +10,12 @@ path = "src/main.rs"
 
 [features]
 default = []
-live-mtproto = ["dep:grammers-client"]
+live-mtproto = ["dep:grammers-client", "dep:base64"]
 
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
+base64 = { workspace = true, optional = true }
 clap.workspace = true
 control-plane = { path = "../../crates/control-plane" }
 grammers-client = { version = "0.12.0", optional = true }
