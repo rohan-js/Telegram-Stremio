@@ -113,7 +113,18 @@ else
 fi
 
 echo "==> ISA guard check (objdump): rejecting AVX-512 / unsupported Zen2+ ops"
-DISASM_BAD="$(objdump -d "${FINAL_BIN}" | grep -E '\b(%zmm[0-9]+|vpdp|vaes|vpclmulqdq|gfni|vpopcnt|rdpid|clwb)\b' | head -n 5 || true)"
+# Matches %zmmN accurately (note: '\b' fails before '%' in grep -E) and allows
+# CPUID runtime-dispatched blake3_*_avx512 routines when symbols are present.
+DISASM_BAD="$(objdump -d "${FINAL_BIN}" | awk '
+    /^[0-9a-f]+ <.*>:/ { sym=$0 }
+    /(^|[^[:alnum:]_])%zmm[0-9]+|(^|[^[:alnum:]_])(vpdp|vaes|vpclmulqdq|gfni|vpopcnt|rdpid|clwb)/ {
+        if (sym ~ /blake3.*avx512/ || sym ~ /_blake3.*avx512/) next
+        if (count < 5) {
+            print sym ": " $0
+            count++
+        }
+    }
+')"
 if [[ -n "${DISASM_BAD}" ]]; then
     echo "ERROR: ISA guard failed! Found instructions unsupported on znver1:" >&2
     echo "${DISASM_BAD}" >&2

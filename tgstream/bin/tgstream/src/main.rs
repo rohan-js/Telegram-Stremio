@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -10,6 +10,12 @@ pub const WG_WARP_FWMARK: u32 = 0x5741;
 
 /// Default Unix domain socket path for Nginx canary (`/dl-rs/`).
 pub const DEFAULT_UNIX_SOCKET: &str = "/run/tgstream/app.sock";
+
+/// Default isolated Rust cache directory.
+pub const DEFAULT_CACHE_DIR: &str = "/mnt/stremio-downloads/cache-rs";
+
+/// Default SQLite database path.
+pub const DEFAULT_SQLITE_PATH: &str = "/mnt/stremio-downloads/cache-rs/tgstream.sqlite";
 
 /// Slab/pool defaults tuned for Oracle E2.1.Micro (956 MiB RAM, 160 MiB service cap).
 const SLAB_CHUNK_BYTES: usize = 512 * 1024;
@@ -42,6 +48,12 @@ enum Commands {
         /// Path to the Unix domain socket.
         #[arg(long, env = "TGSTREAM_UNIX_SOCKET", default_value = DEFAULT_UNIX_SOCKET)]
         unix_socket: PathBuf,
+        /// Isolated cache directory for `/dl-rs/`.
+        #[arg(long, env = "TGSTREAM_CACHE_DIR", default_value = DEFAULT_CACHE_DIR)]
+        cache_dir: PathBuf,
+        /// Path to the SQLite metadata database.
+        #[arg(long, env = "TGSTREAM_SQLITE_PATH", default_value = DEFAULT_SQLITE_PATH)]
+        sqlite_path: PathBuf,
     },
     /// Print compiled slab, pool, allocator, and wg-warp fwmark configuration.
     ProbeInfo,
@@ -50,6 +62,18 @@ enum Commands {
         /// Path to the Unix domain socket.
         #[arg(long, env = "TGSTREAM_UNIX_SOCKET", default_value = DEFAULT_UNIX_SOCKET)]
         unix_socket: PathBuf,
+    },
+    /// Open the SQLite database read-only and print its canonical parity SHA-256 digest.
+    VerifyParity {
+        /// Path to the SQLite metadata database.
+        #[arg(long, env = "TGSTREAM_SQLITE_PATH", default_value = DEFAULT_SQLITE_PATH)]
+        sqlite_path: PathBuf,
+    },
+    /// Report cached file count and total byte size in the isolated cache directory.
+    CheckCache {
+        /// Isolated cache directory for `/dl-rs/`.
+        #[arg(long, env = "TGSTREAM_CACHE_DIR", default_value = DEFAULT_CACHE_DIR)]
+        cache_dir: PathBuf,
     },
 }
 
@@ -67,6 +91,21 @@ struct ProbeInfo {
     default_unix_socket: &'static str,
 }
 
+#[derive(Debug, Serialize)]
+struct ParityReport {
+    sqlite_path: String,
+    parity_sha256: String,
+    row_count: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct CacheReport {
+    cache_dir: String,
+    exists: bool,
+    file_count: u64,
+    total_bytes: u64,
+}
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -78,12 +117,16 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Commands::ProbeInfo => print_probe_info(),
-        Commands::Serve { unix_socket } => {
+        Commands::Serve {
+            unix_socket,
+            cache_dir,
+            sqlite_path,
+        } => {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .context("failed to build current-thread Tokio runtime")?;
-            rt.block_on(serve_unix(unix_socket))
+            rt.block_on(serve_unix(unix_socket, cache_dir, sqlite_path))
         }
         Commands::Health { unix_socket } => {
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -92,6 +135,8 @@ fn main() -> Result<()> {
                 .context("failed to build current-thread Tokio runtime")?;
             rt.block_on(check_health(unix_socket))
         }
+        Commands::VerifyParity { sqlite_path } => verify_parity(sqlite_path),
+        Commands::CheckCache { cache_dir } => check_cache(cache_dir),
     }
 }
 
@@ -116,8 +161,102 @@ fn print_probe_info() -> Result<()> {
     Ok(())
 }
 
+fn verify_parity(sqlite_path: PathBuf) -> Result<()> {
+    let conn = storage::open_reader(&sqlite_path)
+        .with_context(|| format!("failed to open sqlite read-only: {}", sqlite_path.display()))?;
+
+    let mut stmt = conn
+        .prepare(
+            r#"
+            SELECT m.tmdb_id,
+                   m.imdb_id,
+                   COUNT(q.id) AS quality_count,
+                   COALESCE(SUM(q.file_size), 0) AS sum_file_size
+            FROM media_items m
+            LEFT JOIN quality_details q ON q.media_id = m.id
+            GROUP BY m.id, m.tmdb_id, m.imdb_id
+            ORDER BY m.tmdb_id ASC, m.imdb_id ASC, quality_count ASC, sum_file_size ASC
+            "#,
+        )
+        .context("failed to prepare parity query")?;
+
+    let rows: Vec<storage::ParityRow> = stmt
+        .query_map([], |r| {
+            Ok(storage::ParityRow {
+                tmdb_id: r.get(0)?,
+                imdb_id: r.get(1)?,
+                quality_count: r.get(2)?,
+                sum_file_size: r.get(3)?,
+            })
+        })
+        .context("failed to execute parity query")?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .context("failed to read parity rows")?;
+
+    let parity_sha256 = storage::db::compute_parity_digest(&rows);
+    let report = ParityReport {
+        sqlite_path: sqlite_path.display().to_string(),
+        parity_sha256,
+        row_count: rows.len(),
+    };
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
+fn scan_cache_dir(dir: &Path) -> Result<(u64, u64)> {
+    let mut file_count: u64 = 0;
+    let mut total_bytes: u64 = 0;
+    let mut stack = vec![dir.to_path_buf()];
+
+    while let Some(current) = stack.pop() {
+        let entries = std::fs::read_dir(&current)
+            .with_context(|| format!("failed to read cache directory {}", current.display()))?;
+        for entry in entries {
+            let entry = entry
+                .with_context(|| format!("failed to read entry in {}", current.display()))?;
+            let file_type = entry
+                .file_type()
+                .with_context(|| format!("failed to stat {}", entry.path().display()))?;
+            if file_type.is_symlink() {
+                continue;
+            }
+            if file_type.is_dir() {
+                stack.push(entry.path());
+            } else if file_type.is_file() {
+                let meta = entry.metadata().with_context(|| {
+                    format!("failed to read metadata for {}", entry.path().display())
+                })?;
+                file_count += 1;
+                total_bytes = total_bytes.saturating_add(meta.len());
+            }
+        }
+    }
+    Ok((file_count, total_bytes))
+}
+
+fn check_cache(cache_dir: PathBuf) -> Result<()> {
+    let exists = cache_dir.exists();
+    let (file_count, total_bytes) = if exists {
+        scan_cache_dir(&cache_dir)?
+    } else {
+        (0, 0)
+    };
+    let report = CacheReport {
+        cache_dir: cache_dir.display().to_string(),
+        exists,
+        file_count,
+        total_bytes,
+    };
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
+}
+
 #[cfg(unix)]
-async fn serve_unix(unix_socket: PathBuf) -> Result<()> {
+async fn serve_unix(
+    unix_socket: PathBuf,
+    cache_dir: PathBuf,
+    sqlite_path: PathBuf,
+) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
     if let Some(parent) = unix_socket.parent() {
@@ -146,6 +285,34 @@ async fn serve_unix(unix_socket: PathBuf) -> Result<()> {
             state.valid_tokens.push(trimmed.to_string());
         }
     }
+    state.cache_dir = Some(cache_dir.clone());
+    state.backend = Some(std::sync::Arc::new(control_plane::DiskCacheBackend::new(
+        cache_dir.clone(),
+    )));
+
+    let bots = mtproto_core::parse_multi_tokens_from_std_env();
+    let mut direct_lanes = 0usize;
+    let mut warp_lanes = 0usize;
+    let mut relay_lanes = 0usize;
+    for bot in &bots {
+        match bot.lane {
+            mtproto_core::EgressLane::Direct => direct_lanes += 1,
+            mtproto_core::EgressLane::Warp => warp_lanes += 1,
+            mtproto_core::EgressLane::Relay => relay_lanes += 1,
+        }
+    }
+    tracing::info!(
+        cache_dir = %cache_dir.display(),
+        cache_dir_exists = cache_dir.exists(),
+        sqlite_path = %sqlite_path.display(),
+        sqlite_exists = sqlite_path.exists(),
+        bot_total = bots.len(),
+        bot_direct = direct_lanes,
+        bot_warp = warp_lanes,
+        bot_relay = relay_lanes,
+        "tgstream runtime paths and bot lanes inspected"
+    );
+
     let app = control_plane::build_router(state);
     tracing::info!(
         socket = %unix_socket.display(),
@@ -164,7 +331,11 @@ async fn serve_unix(unix_socket: PathBuf) -> Result<()> {
 }
 
 #[cfg(not(unix))]
-async fn serve_unix(unix_socket: PathBuf) -> Result<()> {
+async fn serve_unix(
+    unix_socket: PathBuf,
+    _cache_dir: PathBuf,
+    _sqlite_path: PathBuf,
+) -> Result<()> {
     anyhow::bail!(
         "unix domain socket serving is only supported on Unix targets (requested {})",
         unix_socket.display()

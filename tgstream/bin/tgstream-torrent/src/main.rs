@@ -1,4 +1,6 @@
 mod ipc;
+mod magnet;
+mod peer_filter;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -6,7 +8,10 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::Parser;
 
-use crate::ipc::{MAX_READAHEAD_BYTES, PieceWindowController, TorrentIpcFrame};
+use crate::ipc::{
+    IPC_STATUS_INVALID_FRAME, MAX_READAHEAD_BYTES, PieceWindowController, TorrentIpcFrame,
+    dispatch_frame,
+};
 
 pub const DEFAULT_IPC_SOCKET: &str = "/run/tgstream-torrent/ipc.sock";
 pub const DEFAULT_IDLE_EXIT_SECS: u64 = 60;
@@ -67,7 +72,7 @@ async fn run_worker(cli: Cli) -> Result<()> {
         .with_context(|| format!("failed to chmod ipc socket {}", cli.socket.display()))?;
 
     let idle_timeout = Duration::from_secs(cli.idle_exit_secs.max(1));
-    let _window = PieceWindowController::new(2 * 1024 * 1024, MAX_READAHEAD_BYTES);
+    let mut window = PieceWindowController::new(2 * 1024 * 1024, MAX_READAHEAD_BYTES);
     tracing::info!(
         socket = %cli.socket.display(),
         idle_exit_secs = cli.idle_exit_secs,
@@ -92,12 +97,18 @@ async fn run_worker(cli: Cli) -> Result<()> {
                         match stream.read_exact(&mut buf).await {
                             Ok(_) => match TorrentIpcFrame::from_bytes(&buf) {
                                 Ok(req) => {
-                                    let mut resp = TorrentIpcFrame::new(req.opcode, req.request_id, req.offset, req.length);
-                                    resp.status = 0;
+                                    let (resp, should_shutdown) = dispatch_frame(&req, &mut window);
                                     let _ = stream.write_all(&resp.to_bytes()).await;
+                                    if should_shutdown {
+                                        tracing::info!("received IPC SHUTDOWN opcode, exiting");
+                                        break;
+                                    }
                                 }
                                 Err(err) => {
                                     tracing::warn!(error = %err, "rejected malformed IPC frame");
+                                    let mut resp = TorrentIpcFrame::new(0, 0, 0, 0);
+                                    resp.status = IPC_STATUS_INVALID_FRAME;
+                                    let _ = stream.write_all(&resp.to_bytes()).await;
                                 }
                             },
                             Err(err) => {

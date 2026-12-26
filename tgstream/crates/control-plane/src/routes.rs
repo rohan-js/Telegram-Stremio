@@ -10,6 +10,7 @@
 //! - `GET /nuvio/{token}/collections/{bucket}.json` (5 buckets)
 
 use crate::auth::{verify_link_signature, verify_token_in_set, AuthConfig};
+use crate::backend::{BackendError, ByteRange, StreamBackend};
 use crate::telemetry::{FlightRecorder, METRICS};
 use crate::url_codec::decode_stream_ref;
 use axum::extract::{Path, Query, State};
@@ -18,12 +19,16 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Nginx X-Accel-Redirect internal cache location prefix for `/dl-rs/`.
 pub const X_ACCEL_CACHE_PREFIX: &str = "/_cache_rs/";
+
+/// Maximum bytes read into memory in a single direct (non-X-Accel) HTTP response (4 MiB).
+pub const MAX_DIRECT_RANGE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// All 5 supported Nuvio collection buckets.
 pub const NUVIO_BUCKETS: [&str; 5] = ["full", "discover", "ott", "franchises", "spotlight"];
@@ -34,6 +39,8 @@ pub struct AppState {
     pub valid_tokens: Vec<String>,
     pub flight_recorder: Arc<FlightRecorder>,
     pub x_accel_enabled: bool,
+    pub backend: Option<Arc<dyn StreamBackend>>,
+    pub cache_dir: Option<PathBuf>,
 }
 
 impl Default for AppState {
@@ -43,7 +50,32 @@ impl Default for AppState {
             valid_tokens: Vec::new(),
             flight_recorder: Arc::new(FlightRecorder::default()),
             x_accel_enabled: true,
+            backend: None,
+            cache_dir: None,
         }
+    }
+}
+
+/// Parsed RFC 9110 single byte-range specifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RangeSpec {
+    FromTo(u64, u64),
+    From(u64),
+    Suffix(u64),
+}
+
+struct ActiveStreamGuard;
+
+impl ActiveStreamGuard {
+    fn new() -> Self {
+        METRICS.active_streams.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        METRICS.active_streams.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -141,10 +173,8 @@ async fn internal_metrics() -> Response {
         .into_response()
 }
 
-/// Validate a single RFC 9110 `Range: bytes=start-end` header value.
-/// Returns `Ok(Some((start, end_opt)))` for valid single byte range, `Ok(None)` if absent,
-/// or `Err(())` for malformed/unsatisfiable ranges.
-pub fn parse_range_header(value: &str) -> Result<Option<(u64, Option<u64>)>, ()> {
+/// Parse a single RFC 9110 `Range: bytes=...` header value into a [`RangeSpec`].
+pub fn parse_range_spec(value: &str) -> Result<Option<RangeSpec>, ()> {
     let trimmed = value.trim();
     let Some(spec) = trimmed.strip_prefix("bytes=") else {
         return Err(());
@@ -160,19 +190,129 @@ pub fn parse_range_header(value: &str) -> Result<Option<(u64, Option<u64>)>, ()>
         return Err(());
     }
     if start_s.is_empty() {
-        // Suffix byte range bytes=-N (valid syntactic form)
-        let _suffix: u64 = end_s.parse().map_err(|_| ())?;
-        return Ok(Some((0, None)));
+        let suffix: u64 = end_s.parse().map_err(|_| ())?;
+        if suffix == 0 {
+            return Err(());
+        }
+        return Ok(Some(RangeSpec::Suffix(suffix)));
     }
     let start: u64 = start_s.parse().map_err(|_| ())?;
     if end_s.is_empty() {
-        return Ok(Some((start, None)));
+        return Ok(Some(RangeSpec::From(start)));
     }
     let end: u64 = end_s.parse().map_err(|_| ())?;
     if end < start {
         return Err(());
     }
-    Ok(Some((start, Some(end))))
+    Ok(Some(RangeSpec::FromTo(start, end)))
+}
+
+/// Resolve a parsed [`RangeSpec`] against a known `file_size` into an inclusive [`ByteRange`].
+pub fn resolve_range(spec: RangeSpec, file_size: u64) -> Result<ByteRange, ()> {
+    if file_size == 0 {
+        return Err(());
+    }
+    match spec {
+        RangeSpec::FromTo(start, end) => {
+            if start >= file_size {
+                return Err(());
+            }
+            Ok(ByteRange {
+                start,
+                end: end.min(file_size - 1),
+            })
+        }
+        RangeSpec::From(start) => {
+            if start >= file_size {
+                return Err(());
+            }
+            Ok(ByteRange {
+                start,
+                end: file_size - 1,
+            })
+        }
+        RangeSpec::Suffix(n) => {
+            if n == 0 {
+                return Err(());
+            }
+            let start = file_size.saturating_sub(n);
+            Ok(ByteRange {
+                start,
+                end: file_size - 1,
+            })
+        }
+    }
+}
+
+/// Validate a single RFC 9110 `Range: bytes=start-end` header value.
+/// Returns `Ok(Some((start, end_opt)))` for valid single byte range, `Ok(None)` if absent,
+/// or `Err(())` for malformed/unsatisfiable ranges.
+pub fn parse_range_header(value: &str) -> Result<Option<(u64, Option<u64>)>, ()> {
+    match parse_range_spec(value)? {
+        None => Ok(None),
+        Some(RangeSpec::FromTo(start, end)) => Ok(Some((start, Some(end)))),
+        Some(RangeSpec::From(start)) => Ok(Some((start, None))),
+        Some(RangeSpec::Suffix(_)) => Ok(Some((0, None))),
+    }
+}
+
+fn backend_error_response(err: BackendError, file_size: Option<u64>) -> Response {
+    match err {
+        BackendError::NotFound => (StatusCode::NOT_FOUND, "stream not found").into_response(),
+        BackendError::RangeNotSatisfiable => {
+            let mut resp_headers = HeaderMap::new();
+            if let Some(size) = file_size {
+                if let Ok(val) = HeaderValue::from_str(&format!("bytes */{size}")) {
+                    resp_headers.insert(header::CONTENT_RANGE, val);
+                }
+            }
+            (
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                resp_headers,
+                "range not satisfiable",
+            )
+                .into_response()
+        }
+        BackendError::Unavailable => {
+            (StatusCode::SERVICE_UNAVAILABLE, "backend unavailable").into_response()
+        }
+        BackendError::Upstream(msg) => (StatusCode::BAD_GATEWAY, msg).into_response(),
+    }
+}
+
+fn range_not_satisfiable_response(file_size: u64) -> Response {
+    let mut resp_headers = HeaderMap::new();
+    if let Ok(val) = HeaderValue::from_str(&format!("bytes */{file_size}")) {
+        resp_headers.insert(header::CONTENT_RANGE, val);
+    }
+    (
+        StatusCode::RANGE_NOT_SATISFIABLE,
+        resp_headers,
+        "range not satisfiable",
+    )
+        .into_response()
+}
+
+fn set_content_headers(
+    resp_headers: &mut HeaderMap,
+    mime_type: &str,
+    content_len: u64,
+    partial_range: Option<(ByteRange, u64)>,
+) {
+    resp_headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    let ct = HeaderValue::from_str(mime_type)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    resp_headers.insert(header::CONTENT_TYPE, ct);
+    if let Ok(val) = HeaderValue::from_str(&content_len.to_string()) {
+        resp_headers.insert(header::CONTENT_LENGTH, val);
+    }
+    if let Some((range, file_size)) = partial_range {
+        if let Ok(val) =
+            HeaderValue::from_str(&format!("bytes {}-{}/{file_size}", range.start, range.end))
+        {
+            resp_headers.insert(header::CONTENT_RANGE, val);
+        }
+    }
 }
 
 async fn handle_dl(
@@ -215,10 +355,111 @@ async fn handle_dl(
         return (StatusCode::FORBIDDEN, err.to_string()).into_response();
     }
 
-    if decode_stream_ref(&id).is_err() {
+    let Ok(stream_ref) = decode_stream_ref(&id) else {
         return (StatusCode::BAD_REQUEST, "invalid stream id").into_response();
+    };
+
+    let _active = ActiveStreamGuard::new();
+
+    if let Some(ref backend) = state.backend {
+        let meta = match backend.file_meta(&stream_ref).await {
+            Ok(m) => m,
+            Err(err) => return backend_error_response(err, None),
+        };
+
+        let (mut status, mut range, mut is_partial) =
+            if let Some(raw_range) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+                match parse_range_spec(raw_range) {
+                    Ok(Some(spec)) => match resolve_range(spec, meta.file_size) {
+                        Ok(byte_range) => {
+                            METRICS.range_requests_total.fetch_add(1, Ordering::Relaxed);
+                            (StatusCode::PARTIAL_CONTENT, byte_range, true)
+                        }
+                        Err(()) => return range_not_satisfiable_response(meta.file_size),
+                    },
+                    Ok(None) => (
+                        StatusCode::OK,
+                        ByteRange {
+                            start: 0,
+                            end: meta.file_size.saturating_sub(1),
+                        },
+                        false,
+                    ),
+                    Err(()) => return range_not_satisfiable_response(meta.file_size),
+                }
+            } else {
+                (
+                    StatusCode::OK,
+                    ByteRange {
+                        start: 0,
+                        end: meta.file_size.saturating_sub(1),
+                    },
+                    false,
+                )
+            };
+
+        let mut resp_headers = HeaderMap::new();
+        let full_len = if meta.file_size == 0 { 0 } else { range.len() };
+
+        if is_rs
+            && state.x_accel_enabled
+            && meta.file_size > 0
+            && backend.is_range_cached_on_disk(&id, range)
+        {
+            set_content_headers(
+                &mut resp_headers,
+                &meta.mime_type,
+                full_len,
+                is_partial.then_some((range, meta.file_size)),
+            );
+            let accel_path = format!("{X_ACCEL_CACHE_PREFIX}{id}");
+            if let Ok(val) = HeaderValue::from_str(&accel_path) {
+                resp_headers.insert("x-accel-redirect", val);
+                METRICS.x_accel_hits_total.fetch_add(1, Ordering::Relaxed);
+            }
+            return (status, resp_headers, "").into_response();
+        }
+
+        if is_head {
+            set_content_headers(
+                &mut resp_headers,
+                &meta.mime_type,
+                full_len,
+                is_partial.then_some((range, meta.file_size)),
+            );
+            return (status, resp_headers).into_response();
+        }
+
+        if meta.file_size == 0 {
+            set_content_headers(&mut resp_headers, &meta.mime_type, 0, None);
+            return (StatusCode::OK, resp_headers, "").into_response();
+        }
+
+        // Bound direct in-memory reads to MAX_DIRECT_RANGE_BYTES (4 MiB) per HTTP response.
+        if range.len() > MAX_DIRECT_RANGE_BYTES {
+            range = ByteRange {
+                start: range.start,
+                end: range.start + MAX_DIRECT_RANGE_BYTES - 1,
+            };
+            status = StatusCode::PARTIAL_CONTENT;
+            is_partial = true;
+        }
+
+        let data = match backend.read_range(&stream_ref, range).await {
+            Ok(bytes) => bytes,
+            Err(err) => return backend_error_response(err, Some(meta.file_size)),
+        };
+
+        set_content_headers(
+            &mut resp_headers,
+            &meta.mime_type,
+            data.len() as u64,
+            is_partial.then_some((range, meta.file_size)),
+        );
+        return (status, resp_headers, data).into_response();
     }
 
+    // Fallback lightweight readiness behavior when no StreamBackend is configured.
     let mut range_status = StatusCode::OK;
     if let Some(raw_range) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
         match parse_range_header(raw_range) {
@@ -319,18 +560,106 @@ async fn nuvio_collection(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::{BoxFuture, DiskCacheBackend, StreamFileMeta};
     use crate::url_codec::{encode_stream_ref, StreamRef};
-    use axum::body::Body;
+    use axum::body::{to_bytes, Body, Bytes};
     use axum::http::Request;
+    use std::time::{SystemTime, UNIX_EPOCH};
     use tower::ServiceExt;
+
+    struct MockBackend {
+        payload: Vec<u8>,
+        cached: bool,
+    }
+
+    impl StreamBackend for MockBackend {
+        fn file_meta(
+            &self,
+            _stream_ref: &StreamRef,
+        ) -> BoxFuture<'_, Result<StreamFileMeta, BackendError>> {
+            let size = self.payload.len() as u64;
+            Box::pin(async move {
+                Ok(StreamFileMeta {
+                    file_size: size,
+                    mime_type: "video/mp4".to_string(),
+                    file_name: Some("video.mp4".to_string()),
+                    dc_id: Some(4),
+                })
+            })
+        }
+
+        fn read_range(
+            &self,
+            _stream_ref: &StreamRef,
+            range: ByteRange,
+        ) -> BoxFuture<'_, Result<Bytes, BackendError>> {
+            let start = range.start as usize;
+            let end = (range.end as usize)
+                .checked_add(1)
+                .unwrap_or(self.payload.len());
+            let slice = if start < self.payload.len() && end <= self.payload.len() && start < end {
+                Ok(Bytes::copy_from_slice(&self.payload[start..end]))
+            } else {
+                Err(BackendError::RangeNotSatisfiable)
+            };
+            Box::pin(async move { slice })
+        }
+
+        fn is_range_cached_on_disk(&self, _cache_key: &str, _range: ByteRange) -> bool {
+            self.cached
+        }
+    }
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "tgstream_cp_routes_{label}_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     #[test]
     fn validates_range_header() {
         assert_eq!(parse_range_header("bytes=0-1023"), Ok(Some((0, Some(1023)))));
         assert_eq!(parse_range_header("bytes=512-"), Ok(Some((512, None))));
         assert_eq!(parse_range_header("bytes=-512"), Ok(Some((0, None))));
+        assert_eq!(parse_range_header("bytes=-0"), Err(()));
         assert_eq!(parse_range_header("bytes=100-50"), Err(()));
         assert_eq!(parse_range_header("items=0-10"), Err(()));
+    }
+
+    #[test]
+    fn parses_and_resolves_range_spec() {
+        assert_eq!(
+            parse_range_spec("bytes=-16"),
+            Ok(Some(RangeSpec::Suffix(16)))
+        );
+        assert_eq!(parse_range_spec("bytes=10-"), Ok(Some(RangeSpec::From(10))));
+        assert_eq!(
+            parse_range_spec("bytes=2-5"),
+            Ok(Some(RangeSpec::FromTo(2, 5)))
+        );
+        assert_eq!(parse_range_spec("bytes=-0"), Err(()));
+
+        assert_eq!(
+            resolve_range(RangeSpec::Suffix(16), 100),
+            Ok(ByteRange { start: 84, end: 99 })
+        );
+        assert_eq!(
+            resolve_range(RangeSpec::Suffix(200), 100),
+            Ok(ByteRange { start: 0, end: 99 })
+        );
+        assert_eq!(
+            resolve_range(RangeSpec::FromTo(90, 500), 100),
+            Ok(ByteRange { start: 90, end: 99 })
+        );
+        assert_eq!(resolve_range(RangeSpec::From(100), 100), Err(()));
+        assert_eq!(resolve_range(RangeSpec::From(0), 0), Err(()));
     }
 
     #[tokio::test]
@@ -402,5 +731,185 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(nuvio_404.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn disk_cache_backend_serves_full_partial_head_suffix_and_416() {
+        let dir = make_temp_dir("disk_ranges");
+        let stream_ref = StreamRef {
+            chat_id: -100555666777,
+            msg_id: 12,
+            quality_id: Some("1080p".to_string()),
+        };
+        let encoded = encode_stream_ref(&stream_ref).unwrap();
+        let payload: Vec<u8> = (0u8..100).collect();
+        std::fs::write(dir.join(&encoded), &payload).unwrap();
+
+        let state = AppState {
+            valid_tokens: vec!["tok".to_string()],
+            x_accel_enabled: false,
+            backend: Some(Arc::new(DiskCacheBackend::new(&dir))),
+            cache_dir: Some(dir.clone()),
+            ..Default::default()
+        };
+        let app = build_router(state);
+
+        // 200 OK full body
+        let full = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/dl-rs/tok/{encoded}/video.bin"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(full.status(), StatusCode::OK);
+        assert_eq!(full.headers().get(header::CONTENT_LENGTH).unwrap(), "100");
+        assert!(full.headers().get("x-accel-redirect").is_none());
+        let full_body = to_bytes(full.into_body(), 1024).await.unwrap();
+        assert_eq!(full_body.as_ref(), payload.as_slice());
+
+        // 206 Partial Content
+        let partial = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/dl-rs/tok/{encoded}/video.bin"))
+                    .header(header::RANGE, "bytes=10-25")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            partial.headers().get(header::CONTENT_RANGE).unwrap(),
+            "bytes 10-25/100"
+        );
+        assert_eq!(partial.headers().get(header::CONTENT_LENGTH).unwrap(), "16");
+        let partial_body = to_bytes(partial.into_body(), 1024).await.unwrap();
+        assert_eq!(partial_body.as_ref(), &payload[10..26]);
+
+        // HEAD (empty body + exact Content-Length)
+        let head = app
+            .clone()
+            .oneshot(
+                Request::head(format!("/dl-rs/tok/{encoded}/video.bin"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(head.status(), StatusCode::OK);
+        assert_eq!(head.headers().get(header::CONTENT_LENGTH).unwrap(), "100");
+        let head_body = to_bytes(head.into_body(), 1024).await.unwrap();
+        assert!(head_body.is_empty());
+
+        // Suffix range bytes=-16
+        let suffix = app
+            .clone()
+            .oneshot(
+                Request::get(format!("/dl-rs/tok/{encoded}/video.bin"))
+                    .header(header::RANGE, "bytes=-16")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(suffix.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            suffix.headers().get(header::CONTENT_RANGE).unwrap(),
+            "bytes 84-99/100"
+        );
+        let suffix_body = to_bytes(suffix.into_body(), 1024).await.unwrap();
+        assert_eq!(suffix_body.as_ref(), &payload[84..100]);
+
+        // 416 Range Not Satisfiable
+        let oob = app
+            .oneshot(
+                Request::get(format!("/dl-rs/tok/{encoded}/video.bin"))
+                    .header(header::RANGE, "bytes=150-200")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(oob.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        assert_eq!(
+            oob.headers().get(header::CONTENT_RANGE).unwrap(),
+            "bytes */100"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn x_accel_redirect_only_when_cached_on_disk() {
+        let stream_ref = StreamRef {
+            chat_id: -100777888999,
+            msg_id: 5,
+            quality_id: None,
+        };
+        let encoded = encode_stream_ref(&stream_ref).unwrap();
+        let payload = b"0123456789abcdef".to_vec();
+
+        // NOT cached -> stream bytes directly, NO X-Accel-Redirect
+        let uncached_app = build_router(AppState {
+            valid_tokens: vec!["tok".to_string()],
+            x_accel_enabled: true,
+            backend: Some(Arc::new(MockBackend {
+                payload: payload.clone(),
+                cached: false,
+            })),
+            ..Default::default()
+        });
+        let resp_uncached = uncached_app
+            .oneshot(
+                Request::get(format!("/dl-rs/tok/{encoded}/video.mp4"))
+                    .header(header::RANGE, "bytes=2-7")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_uncached.status(), StatusCode::PARTIAL_CONTENT);
+        assert!(resp_uncached.headers().get("x-accel-redirect").is_none());
+        assert_eq!(
+            resp_uncached.headers().get(header::CONTENT_RANGE).unwrap(),
+            "bytes 2-7/16"
+        );
+        let body = to_bytes(resp_uncached.into_body(), 1024).await.unwrap();
+        assert_eq!(body.as_ref(), b"234567");
+
+        // Cached -> emit X-Accel-Redirect, empty body
+        let cached_app = build_router(AppState {
+            valid_tokens: vec!["tok".to_string()],
+            x_accel_enabled: true,
+            backend: Some(Arc::new(MockBackend {
+                payload,
+                cached: true,
+            })),
+            ..Default::default()
+        });
+        let resp_cached = cached_app
+            .oneshot(
+                Request::get(format!("/dl-rs/tok/{encoded}/video.mp4"))
+                    .header(header::RANGE, "bytes=2-7")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_cached.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            resp_cached.headers().get("x-accel-redirect").unwrap(),
+            &format!("/_cache_rs/{encoded}")
+        );
+        assert_eq!(
+            resp_cached.headers().get(header::CONTENT_LENGTH).unwrap(),
+            "6"
+        );
+        let body = to_bytes(resp_cached.into_body(), 1024).await.unwrap();
+        assert!(body.is_empty());
     }
 }

@@ -5,6 +5,9 @@ pub mod crypto;
 pub mod egress;
 pub mod framing;
 pub mod pool;
+pub mod session;
+pub mod tl;
+pub mod transport;
 pub mod worker_proto;
 
 pub use crypto::{
@@ -22,6 +25,23 @@ pub use framing::{
 pub use pool::{
     parse_multi_tokens_env, parse_multi_tokens_from_std_env, AimdWindow, BotLaneConfig,
     CooldownTracker, EgressLane, HeadroomTracker, PoolConfig,
+};
+pub use session::{
+    sha1_digest, AuthKey, FileLocation, MtprotoBackendConfig, MtprotoClientPool, SessionError,
+};
+pub use tl::{
+    classify_rpc_error_message, decode_upload_response, ChannelsGetMessages,
+    InputDocumentFileLocation, InputPeerChannel, MessagesGetMessages, RpcErrorResponse, TlError,
+    TlReader, TlWriter, UploadFileResponse, UploadGetFile, TL_CHANNELS_GET_MESSAGES,
+    TL_INPUT_DOCUMENT_FILE_LOCATION, TL_INPUT_MESSAGE_ID, TL_INPUT_PEER_CHANNEL,
+    TL_MESSAGES_GET_MESSAGES, TL_UPLOAD_GET_FILE, TL_VECTOR, UPLOAD_GET_FILE_FLAG_CDN_SUPPORTED,
+    UPLOAD_GET_FILE_FLAG_PRECISE,
+};
+pub use transport::{
+    connect_dc, connect_lane_tcp, production_dc_addr, socks5_handshake,
+    transport_error_description, DcEndpoint, TcpAbridged, TcpIntermediate, TransportCodec,
+    TransportError, TransportFrame, ABRIDGED_INIT, INTERMEDIATE_INIT, MAX_FRAME_LEN,
+    MTPROTO_PORT, PRODUCTION_DCS,
 };
 pub use worker_proto::{
     compute_auth_mac, verify_auth_mac, ProtoError, WorkerOp, WorkerRequestHeader,
