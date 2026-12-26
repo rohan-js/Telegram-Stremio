@@ -604,7 +604,7 @@ mod tests {
         for (code, msg, expected) in cases {
             let mut inner = Vec::new();
             inner.extend_from_slice(&TL_RPC_ERROR.to_le_bytes());
-            inner.extend_from_slice(&code.to_le_bytes());
+            inner.extend_from_slice(&(code as i32).to_le_bytes());
             inner.extend_from_slice(&encode_tl_bytes(msg.as_bytes()));
             let frame = wrap_mtproto_frame(&build_rpc_result(1, &inner));
             match parse_decrypted_frame(&frame, false).unwrap() {
