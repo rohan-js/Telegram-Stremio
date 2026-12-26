@@ -465,14 +465,15 @@ impl LiveMtprotoBackend {
             };
 
             let invoke_chunk = |d: &CachedDocument| {
+                let c = client.clone();
                 let req = make_req(d);
                 let dc = d.dc_id.map(i32::from);
                 async move {
                     match dc {
                         Some(dc_id) if (1..=5).contains(&dc_id) => {
-                            client.invoke_in_dc(dc_id, &req).await
+                            c.invoke_in_dc(dc_id, &req).await
                         }
-                        _ => client.invoke(&req).await,
+                        _ => c.invoke(&req).await,
                     }
                 }
             };
