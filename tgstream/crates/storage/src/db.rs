@@ -1000,6 +1000,7 @@ mod tests {
             "missing FTS5 virtual table: {FTS_VIRTUAL_TABLE}"
         );
 
+        drop(stmt);
         drop(reader);
         drop(engine);
         let _ = std::fs::remove_file(&path);
