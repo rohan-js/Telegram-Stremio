@@ -11,7 +11,7 @@ use aes_gcm::{
     Aes256Gcm, KeyInit, Nonce,
 };
 use hkdf::Hkdf;
-use rand::{rngs::OsRng, RngCore};
+use rand::RngCore;
 use sha2::Sha256;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -79,7 +79,7 @@ pub fn seal_aead(
         .map_err(|e| StorageError::Crypto(format!("cipher init failed: {e}")))?;
 
     let mut nonce_bytes = [0u8; GCM_NONCE_LEN];
-    OsRng.fill_bytes(&mut nonce_bytes);
+    rand::rng().fill_bytes(&mut nonce_bytes);
     let nonce = Nonce::from_slice(&nonce_bytes);
 
     let ciphertext = cipher
